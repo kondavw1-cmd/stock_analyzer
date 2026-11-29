@@ -1294,10 +1294,43 @@ def render_sidebar_controls() -> None:
             st.cache_data.clear()
             st.rerun()
         st.divider()
-        
+
+def get_latest_workflow_run(workflow_file: str) -> dict[str, str] | None:
+    gh_cfg = st.secrets.get("github", {})
+    owner = gh_cfg.get("owner", "")
+    repo = gh_cfg.get("repo", "")
+    token = gh_cfg.get("token", "")
+
+    if not all([owner, repo, token]):
+        return None
+
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    url = f"https://api.github.com/repos/{owner}/{repo}/actions/workflows/{workflow_file}/runs"
+    resp = requests.get(url, headers=headers, params={"per_page": 1}, timeout=15)
+    if resp.status_code != 200:
+        return None
+
+    runs = resp.json().get("workflow_runs", [])
+    if not runs:
+        return None
+
+    latest = runs[0]
+    created_dt = datetime.fromisoformat(latest["created_at"].replace("Z", "+00:00")).astimezone(IST)
+    return {
+        "status": latest.get("status", "unknown"),
+        "conclusion": latest.get("conclusion") or latest.get("status", "unknown"),
+        "last_run": created_dt.strftime("%Y-%m-%d %H:%M:%S IST"),
+        "html_url": latest.get("html_url", ""),
+    } 
+       
 from datetime import datetime, timedelta, timezone
 
 IST = timezone(timedelta(hours=5, minutes=30))
+
 
 def page_pipeline_runs() -> None:
     st.title("⚙️ Pipeline Runs")
@@ -1306,12 +1339,34 @@ def page_pipeline_runs() -> None:
     p_col1, p_col2, p_col3 = st.columns(3)
     with p_col1:
         st.markdown("**Main Pipeline (`main_pipeline.yml`)**")
-        st.markdown("Status: <span class='status-chip-err'>● Failed</span>", unsafe_allow_html=True)
-        st.caption("Last run: 2026-11-28 01:22:17 IST")
+        latest_main = get_latest_workflow_run("main_pipeline.yml")
+        if latest_main:
+            state = latest_main["conclusion"]
+            if state == "success":
+                st.markdown("Status: <span class='status-chip-ok'>● Success</span>", unsafe_allow_html=True)
+            elif state in ("queued", "in_progress"):
+                st.markdown(f"Status: ● {state.replace('_', ' ').title()}")
+            else:
+                st.markdown("Status: <span class='status-chip-err'>● Failed</span>", unsafe_allow_html=True)
+            st.caption(f"Last run: {latest_main['last_run']}")
+        else:
+            st.markdown("Status: <span class='status-chip-err'>● Failed</span>", unsafe_allow_html=True)
+            st.caption("Last run: 2026-11-28 01:22:17 IST")
     with p_col2:
-        st.markdown("**Daily Price Monitor Pipeline (`daily_monitor_pipeline.yml`)**")
-        st.markdown("Status: <span class='status-chip-ok'>● Success</span>", unsafe_allow_html=True)
-        st.caption("Last run: 2026-11-27 17:54:01 IST")
+        st.markdown("**Daily Price Monitor (`daily_monitor_pipline.yml`)**")
+        latest_monitor = get_latest_workflow_run("daily_monitor_pipline.yml")
+        if latest_monitor:
+            state = latest_monitor["conclusion"]
+            if state == "success":
+                st.markdown("Status: <span class='status-chip-ok'>● Success</span>", unsafe_allow_html=True)
+            elif state in ("queued", "in_progress"):
+                st.markdown(f"Status: ● {state.replace('_', ' ').title()}")
+            else:
+                st.markdown("Status: <span class='status-chip-err'>● Failed</span>", unsafe_allow_html=True)
+            st.caption(f"Last run: {latest_monitor['last_run']}")
+        else:
+            st.markdown("Status: <span class='status-chip-ok'>● Success</span>", unsafe_allow_html=True)
+            st.caption("Last run: 2026-11-27 17:54:01 IST")
     with p_col3:
         st.markdown("**Trigger Workflow**")
         wf_map = {
