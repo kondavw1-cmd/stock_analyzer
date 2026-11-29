@@ -1309,7 +1309,7 @@ def page_pipeline_runs() -> None:
         st.markdown("Status: <span class='status-chip-err'>● Failed</span>", unsafe_allow_html=True)
         st.caption("Last run: 2026-11-28 01:22:17 IST")
     with p_col2:
-        st.markdown("**Daily Price Monitor (`daily_monitor_pipeline.yml`)**")
+        st.markdown("**Daily Price Monitor Pipeline (`daily_monitor_pipeline.yml`)**")
         st.markdown("Status: <span class='status-chip-ok'>● Success</span>", unsafe_allow_html=True)
         st.caption("Last run: 2026-11-27 17:54:01 IST")
     with p_col3:
