@@ -89,6 +89,39 @@ DEFAULT_CLASSIFICATION_SAMPLE = """[
 ]"""
 
 
+def trigger_github_workflow(
+    workflow_file: str,
+    inputs: dict[str, str] | None = None,
+    ref: str | None = None,
+) -> tuple[bool, str]:
+    """Triggers a GitHub Actions workflow via workflow_dispatch."""
+    gh_cfg = st.secrets.get("github", {})
+    owner = gh_cfg.get("owner", "")
+    repo = gh_cfg.get("repo", "")
+    token = gh_cfg.get("token", "")
+    branch = ref or gh_cfg.get("branch", "main")
+
+    if not all([owner, repo, token]):
+        return False, "Missing `[github]` `owner`, `repo`, or `token` in Streamlit secrets."
+
+    url = f"https://api.github.com/repos/{owner}/{repo}/actions/workflows/{workflow_file}/dispatches"
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    payload: dict[str, object] = {"ref": branch}
+    if inputs:
+        payload["inputs"] = inputs
+
+    try:
+        resp = requests.post(url, headers=headers, json=payload, timeout=15)
+        if resp.status_code == 204:
+            return True, f"Dispatched `{workflow_file}` on `{branch}`."
+        return False, f"GitHub API error ({resp.status_code}): {resp.text}"
+    except Exception as exc:
+        return False, f"Request failed: {exc}"
+    
 # ==========================================
 # 2. SUPABASE CONNECTION & DATA HELPERS
 # ==========================================
@@ -1281,18 +1314,19 @@ def page_pipeline_runs() -> None:
         st.caption("Last run: 2026-11-27 17:54:01 IST")
     with p_col3:
         st.markdown("**Trigger Workflow**")
+        wf_map = {
+            "Main Pipeline (main_pipeline.yml)": "main_pipeline.yml",
+            "Daily Price Monitor (daily_monitor_pipeline.yml)": "daily_monitor_pipeline.yml",
+        }
         selected_wf = st.selectbox(
             "Select Pipeline",
-            [
-                "Main Pipeline (main_pipeline.yml)",
-                "Daily Price Monitor (daily_monitor_pipeline.yml)",
-            ],
+            list(wf_map.keys()),
             label_visibility="collapsed",
             key="pipeline_page_wf_select",
         )
 
         run_date_str: str | None = None
-        if "main_pipeline.yml" in selected_wf:
+        if wf_map[selected_wf] == "main_pipeline.yml":
             use_run_date = st.checkbox(
                 "Pass `--run-date`",
                 value=False,
@@ -1307,10 +1341,13 @@ def page_pipeline_runs() -> None:
                 run_date_str = picked_date.strftime("%Y-%m-%d")
 
         if st.button("🚀 Run Selected Pipeline", type="primary", key="pipeline_page_run_btn"):
-            if run_date_str:
-                st.info(f"Selected workflow: {selected_wf} | `--run-date {run_date_str}`")
+            wf_file = wf_map[selected_wf]
+            wf_inputs = {"run_date": run_date_str} if run_date_str else None
+            ok, msg = trigger_github_workflow(wf_file, inputs=wf_inputs)
+            if ok:
+                st.success(f"{msg} Check GitHub Actions for the run.")
             else:
-                st.info(f"Selected workflow: {selected_wf}")
+                st.error(msg)
 
 def page_tradebook_upload() -> None:
     st.title("📁 Tradebook Upload")
