@@ -1353,8 +1353,8 @@ def page_pipeline_runs() -> None:
             st.markdown("Status: <span class='status-chip-err'>● Failed</span>", unsafe_allow_html=True)
             st.caption("Last run: 2026-11-28 01:22:17 IST")
     with p_col2:
-        st.markdown("**Daily Price Monitor (`daily_monitor_pipline.yml`)**")
-        latest_monitor = get_latest_workflow_run("daily_monitor_pipline.yml")
+        st.markdown("**Daily Price Monitor (`daily_monitor_pipeline.yml`)**")
+        latest_monitor = get_latest_workflow_run("daily_monitor_pipeline.yml")
         if latest_monitor:
             state = latest_monitor["conclusion"]
             if state == "success":
