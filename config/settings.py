@@ -16,11 +16,44 @@ logger = logging.getLogger("PortfolioEngine")
 # Debug & Testing Toggles
 DEBUG_MODE = True  # Set to False when running the full production Nifty 750 pipeline
 DEBUG_TICKERS = [
-    "KMEW.NS",
-    "LOTUSDEV.NS",
-    "SKYGOLD.NS",
-    "SSWL.NS",
+    "UJJIVANSFB.NS",
     "TFCILTD.NS",
+    "SUNPHARMA.NS",
+    "UNITDSPR.NS",
+    "PRICOLLTD.NS",
+    "SONACOMS.NS",
+    "SAREGAMA.NS",
+    "NELCO.NS",
+    "SSWL.NS",
+    "RRKABEL.NS",
+    "UNIPARTS.NS",
+    "BAJFINANCE.NS",
+    "RBA.NS",
+    "IRISDOREME.NS",
+    "REDINGTON.NS",
+    "MANORAMA.NS",
+    "IOLCP.NS",
+    "RISHABH.NS",
+    "MANINDS.NS",
+    "DEEPINDS.NS",
+    "SHANTIGEAR.NS",
+    "ANTELOPUS.NS",
+    "SEAMECLTD.NS",
+    "SKYGOLD.NS",
+    "LOTUSDEV.NS",
+    "SUNFLAG.NS",
+    "KMEW.NS",
+    "JPL.NS",
+    "LAURUSLABS.NS",
+    "SOUTHBANK.NS",
+    "SHYAMMETL.NS",
+    "AUROPHARMA.NS",
+    "ATHERENERG.NS",
+    "ACUTAAS.NS",
+    "SGMART.NS",
+    "KOTAKBANK.NS",
+    "SAILIFE.NS",
+    "ENTERO.NS",
 ]
 
 CURRENT_RUN_DATE = datetime.date.today().strftime("%Y-%m-%d")
@@ -76,3 +109,56 @@ SECTOR_INDEX_MAP = {
     "MISCELLANEOUS": "^CRSLDX",
     "CONGLOMERATES": "^CRSLDX"
 }
+
+UNIVERSE_750_COLUMNS = [
+    "Instrument",
+    "LTP",
+    "Macro Economic Sector",
+    "Sector",
+    "Industry",
+    "Basic Industry",
+    "Broad Based Index",
+    "Market CAP",
+    "Upcoming Event Date",
+    "Upcoming Event Name",
+    "Volatility_%",
+    "Sharpe_Ratio",
+    "ATH (P-66%)",
+    "ATP (P-75%)",
+    "Nifty 500 [OTP] (P-82%)",
+    "Sector Index (P-82%)",
+    "Allowed Investment",
+    "Allowed Shares",
+    "REMARKS",
+    "REVISION SCORE",
+    "ACTION",
+    "Week 1",
+    "Week 2",
+    "Week 3",
+    "Week 4",
+    "Created At",
+    "Last Updated At",
+]
+
+ACTION_HISTORY_11M_COLUMNS = [
+    "Instrument",
+    "Jan",
+    "Feb",
+    "Mar",
+    "Apr",
+    "May",
+    "Jun",
+    "Jul",
+    "Aug",
+    "Sep",
+    "Oct",
+    "Nov",
+    "Dec",
+    "Last Updated At",
+]
+
+WEEK_COLS = ["Week 1", "Week 2", "Week 3", "Week 4"]
+
+WIDE_HISTORY_TABLE = "action_history_last_week_11m"
+
+MONTH_COLS = ACTION_HISTORY_11M_COLUMNS[1:-1]  # ["Jan", ..., "Dec"]

@@ -1,9 +1,10 @@
-DROP TABLE IF EXISTS public.universe_of_750_stocks_scores;
-
 CREATE TABLE public.universe_of_750_stocks_scores (
     "Instrument" TEXT PRIMARY KEY NOT NULL,
     "LTP" NUMERIC,
+    "Macro Economic Sector" TEXT,
     "Sector" TEXT,
+    "Industry" TEXT,
+    "Basic Industry" TEXT,
     "Broad Based Index" TEXT,
     "Market CAP" TEXT,
     "Upcoming Event Date" TEXT,
@@ -19,11 +20,7 @@ CREATE TABLE public.universe_of_750_stocks_scores (
     "REMARKS" TEXT,
     "REVISION SCORE" NUMERIC NOT NULL,
     "ACTION" TEXT NOT NULL,
-    "Monday" TEXT,
-    "Tuesday" TEXT,
-    "Wensday" TEXT,
-    "Thursday" TEXT,
-    "Friday" TEXT,
+    "Week 1" TEXT,
     "Week 2" TEXT,
     "Week 3" TEXT,
     "Week 4" TEXT,

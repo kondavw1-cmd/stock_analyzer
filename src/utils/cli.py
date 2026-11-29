@@ -1,15 +1,16 @@
 import argparse
 
+from config.settings import CURRENT_RUN_DATE
+
 
 def parse_arguments():
     """Parses command-line arguments for pipeline control."""
     parser = argparse.ArgumentParser(description="Stock Analysis & Portfolio Engine")
 
-    # 1. Set up command-line argument parser
     parser.add_argument(
-        "--skip-upload", 
-        action="store_true", 
-        help="Skip upload reports to supabase storage during execution"
+        "--skip-upload",
+        action="store_true",
+        help="Skip upload reports to supabase storage during execution",
     )
 
     print("[INFO] PortfolioEngine: Starting pipeline execution...")
@@ -18,21 +19,45 @@ def parse_arguments():
         type=str,
         choices=["debug", "full"],
         default="debug",
-        help="Execution mode: 'debug' uses a minimal 10-stock list, 'full' runs the Nifty 750 universe."
+        help="Execution mode: 'debug' uses a minimal 10-stock list, 'full' runs the Nifty 750 universe.",
     )
     parser.add_argument(
         "--clear-cache",
         action="store_true",
-        help="Clear all intermediate cache files in data/cache/ before starting."
+        help="Clear all intermediate cache files in data/cache/ before starting.",
     )
     parser.add_argument(
         "--skip-db",
         action="store_true",
-        help="Skip syncing computed dataframes to Supabase PostgreSQL."
+        help="Skip syncing computed dataframes to Supabase PostgreSQL.",
     )
     parser.add_argument(
         "--skip-notifications",
         action="store_true",
-        help="Skip sending Discord webhooks and email alerts."
+        help="Skip sending Discord webhooks and email alerts.",
+    )
+    parser.add_argument(
+        "--run-date",
+        type=str,
+        default=CURRENT_RUN_DATE,
+        help="Run date (YYYY-MM-DD); anchors momentum snapshots to that week's Friday.",
+    )
+    parser.add_argument(
+        "--ranking-mode",
+        type=str,
+        choices=["weighted_count", "count_first"],
+        default="weighted_count",
+        help="Momentum leadership ranking mode (default: weighted_count).",
+    )
+    parser.add_argument(
+        "--min-leader-score",
+        type=float,
+        default=55.0,
+        help="Minimum leadership_score gate for LEADER status (default: 55.0).",
+    )
+    parser.add_argument(
+        "--skip-momentum",
+        action="store_true",
+        help="Skip building and persisting 4-tier hierarchy momentum snapshots.",
     )
     return parser.parse_args()

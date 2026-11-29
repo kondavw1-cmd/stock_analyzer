@@ -2,6 +2,30 @@ import datetime
 import logging
 import pandas as pd
 
+HIERARCHY_COLUMNS: list[str] = [
+    "Macro Economic Sector",
+    "Sector",
+    "Industry",
+    "Basic Industry",
+]
+
+GROUP_STOCK_RANKING_COLUMNS: list[str] = [
+    "Review_Score",
+    "Nifty_Alpha",
+    "Current_Qtr_Profit",
+]
+
+COLUMN_ALIASES: dict[str, list[str]] = {
+    "Macro Economic Sector": ["Macro Economic Sector", "macro_economic_sector", "Macro_Economic_Sector"],
+    "Sector": ["Sector", "sector"],
+    "Industry": ["Industry", "industry"],
+    "Basic Industry": ["Basic Industry", "basic_industry", "Basic_Industry"],
+    "Review_Score": ["Review_Score", "review_score"],
+    "Nifty_Alpha": ["Nifty_Alpha", "nifty_alpha"],
+    "Current_Qtr_Profit": ["Current_Qtr_Profit", "current_qtr_profit"],
+}
+
+
 logger = logging.getLogger(__name__)
 
 
@@ -277,3 +301,88 @@ def build_universe_750_scores_df(
 
     universe_df = pd.DataFrame(assembled_rows)
     return universe_df.sort_values("Instrument")
+
+
+
+def _normalize_sym(val: object) -> str:
+    if val is None or (isinstance(val, float) and pd.isna(val)):
+        return ""
+    s = str(val).strip().upper()
+    return s[:-3] if s.endswith((".NS", ".BO")) else s
+
+
+def ensure_universe_ranking_columns(
+    universe_df: pd.DataFrame,
+    source_scored_df: pd.DataFrame | None = None,
+) -> pd.DataFrame:
+    """
+    Ensures `universe_df` contains all 4 hierarchy columns and stock ranking columns
+    (`Review_Score`, `Nifty_Alpha`, `Current_Qtr_Profit`), backfilling from `source_scored_df`
+    or matching case-insensitive aliases when needed.
+    """
+    if universe_df is None or universe_df.empty:
+        return pd.DataFrame()
+
+    df = universe_df.copy()
+    required_cols = HIERARCHY_COLUMNS + GROUP_STOCK_RANKING_COLUMNS
+
+    # 1. Resolve case/alias variants into canonical column names
+    lower_map = {str(c).strip().lower(): c for c in df.columns}
+    for target_col in required_cols:
+        if target_col not in df.columns:
+            for alias in COLUMN_ALIASES.get(target_col, [target_col]):
+                matched = lower_map.get(alias.strip().lower())
+                if matched and matched in df.columns:
+                    df[target_col] = df[matched]
+                    break
+
+    # 2. Backfill missing or all-null required columns from source_scored_df by symbol
+    if source_scored_df is not None and not source_scored_df.empty:
+        u_sym_col = next((c for c in ("Instrument", "Ticker", "Symbol") if c in df.columns), None)
+        s_sym_col = next(
+            (c for c in ("Instrument", "Ticker", "Symbol") if c in source_scored_df.columns),
+            None,
+        )
+
+        if u_sym_col and s_sym_col:
+            src = source_scored_df.copy()
+            src_lower = {str(c).strip().lower(): c for c in src.columns}
+            src["_sym_key"] = src[s_sym_col].apply(_normalize_sym)
+            src = src[src["_sym_key"] != ""].drop_duplicates(subset=["_sym_key"], keep="first")
+            src_indexed = src.set_index("_sym_key")
+
+            df["_sym_key"] = df[u_sym_col].apply(_normalize_sym)
+
+            for target_col in required_cols:
+                needs_fill = target_col not in df.columns or df[target_col].isna().all()
+                if not needs_fill:
+                    continue
+
+                src_col_name = target_col if target_col in src_indexed.columns else None
+                if not src_col_name:
+                    for alias in COLUMN_ALIASES.get(target_col, [target_col]):
+                        m = src_lower.get(alias.strip().lower())
+                        if m and m in src_indexed.columns:
+                            src_col_name = m
+                            break
+
+                if src_col_name:
+                    mapped_vals = df["_sym_key"].map(src_indexed[src_col_name])
+                    if target_col in df.columns:
+                        df[target_col] = df[target_col].combine_first(mapped_vals)
+                    else:
+                        df[target_col] = mapped_vals
+
+            df = df.drop(columns=["_sym_key"])
+
+    # 3. Guarantee every required column exists even if completely unavailable
+    for target_col in required_cols:
+        if target_col not in df.columns:
+            df[target_col] = pd.NA
+
+    # 4. Enforce numeric dtype on stock ranking metrics
+    for num_col in GROUP_STOCK_RANKING_COLUMNS:
+        if num_col in df.columns:
+            df[num_col] = pd.to_numeric(df[num_col], errors="coerce")
+
+    return df

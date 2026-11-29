@@ -1,94 +1,63 @@
 import collections
-from typing import Dict, Union
+from datetime import date
+from typing import Dict, Iterable, List, Optional, Tuple, Union
+
 import pandas as pd
 import yfinance as yf
+
+from src.trading.charges import calculate_zerodha_charges
 from src.utils.helpers import calculate_holding_duration_in_weeks
 
-
-def calculate_zerodha_charges(
-    buy_price: float,
-    sell_price: float,
-    qty: float,
-    segment: str = 'intraday',
-    exchange: str = 'NSE'
-) -> Dict[str, Union[float, Dict[str, float]]]:
-    """
-    Calculates exact Zerodha charges, taxes, and net P&L for Equity Delivery and Intraday trades.
-    """
-    buy_val = buy_price * qty
-    sell_val = sell_price * qty
-    turnover = buy_val + sell_val
-    gross_pnl = sell_val - buy_val
-
-    segment = segment.lower()
-    exchange = exchange.upper()
-
-    # 1. Brokerage Calculation
-    if segment == 'delivery':
-        buy_brokerage = 0.0
-        sell_brokerage = 0.0
-    elif segment == 'intraday':
-        buy_brokerage = min(20.0, buy_val * 0.0003)
-        sell_brokerage = min(20.0, sell_val * 0.0003)
-    else:
-        raise ValueError("Invalid segment. Use 'delivery' or 'intraday'.")
-
-    brokerage = round(buy_brokerage + sell_brokerage, 3)
-
-    # 2. Securities Transaction Tax (STT)
-    if segment == 'delivery':
-        stt = (buy_val * 0.001) + (sell_val * 0.001)
-    else:
-        stt = sell_val * 0.00025
-
-    stt = round(stt, 3)
-
-    # 3. Exchange Transaction Charges
-    txn_rate = 0.0000297 if exchange == 'NSE' else 0.0000375
-    exchange_charges = round(turnover * txn_rate, 3)
-
-    # 4. SEBI Turnover Charges
-    sebi_charges = round(turnover * 0.000001, 3)
-
-    # 5. Stamp Duty (Buy side only)
-    stamp_rate = 0.00015 if segment == 'delivery' else 0.00003
-    stamp_duty = round(buy_val * stamp_rate, 3)
-
-    # 6. Goods and Services Tax (GST)
-    gst_taxable_value = brokerage + exchange_charges + sebi_charges
-    gst = round(gst_taxable_value * 0.18, 3)
-
-    # 7. DP Charges (Depository Participant Charges - Sell side delivery only)
-    dp_charges = 15.34 if segment == 'delivery' else 0.0
-
-    # Total Charges Calculation
-    total_charges = round(
-        brokerage + stt + exchange_charges + sebi_charges + stamp_duty + gst + dp_charges,
-        3
-    )
-
-    net_pnl = round(gross_pnl - total_charges, 3)
-    breakeven = round(total_charges / qty, 3) if qty > 0 else 0.0
-
-    return {
-        "total_charges": total_charges,
-        "gross_pnl": round(gross_pnl, 3),
-        "net_pnl": net_pnl,
-        "breakeven_per_share": breakeven,
-        "breakdown": {
-            "brokerage": brokerage,
-            "stt": stt,
-            "exchange_charges": exchange_charges,
-            "sebi_charges": sebi_charges,
-            "stamp_duty": stamp_duty,
-            "gst": gst,
-            "dp_charges": dp_charges
-        }
-    }
+# Format:
+#   SYMBOL: [
+#       (ex_date_iso_str, multiplier_on_qty),
+#   ]
+# Example: 5:1 stock split on 2026-11-06 -> 1 share becomes 5 shares, price / 5.
+DEFAULT_CORPORATE_SPLITS: Dict[str, List[Tuple[str, float]]] = {
+    "KMEW": [
+        ("2026-11-06", 5.0),
+    ],
+}
 
 
-def _parse_trade_batches(csv_filepath: str) -> list:
-    """Shared helper to parse CSV and run FIFO matching."""
+def _apply_corporate_splits(
+    df: pd.DataFrame,
+    symbol_col: str,
+    time_col: str,
+    corporate_splits: Optional[Dict[str, Iterable[Tuple[str, float]]]] = None,
+) -> pd.DataFrame:
+    """Adjusts trade quantities and prices for splits/bonuses prior to ex_date."""
+    splits = DEFAULT_CORPORATE_SPLITS if corporate_splits is None else corporate_splits
+    if df.empty or not splits:
+        return df
+
+    adjusted = df.copy()
+    adjusted["quantity"] = pd.to_numeric(adjusted["quantity"], errors="coerce")
+    adjusted["price"] = pd.to_numeric(adjusted["price"], errors="coerce")
+    trade_dates = pd.to_datetime(adjusted[time_col], errors="coerce").dt.date
+
+    for symbol, events in splits.items():
+        sym_mask = adjusted[symbol_col].astype(str).str.strip().str.upper() == symbol.strip().upper()
+        if not sym_mask.any():
+            continue
+
+        for ex_date_str, mult in events:
+            if mult is None or mult <= 0 or mult == 1.0:
+                continue
+            ex_dt = date.fromisoformat(ex_date_str)
+            lot_mask = sym_mask & trade_dates.notna() & (trade_dates < ex_dt)
+            if lot_mask.any():
+                adjusted.loc[lot_mask, "quantity"] = adjusted.loc[lot_mask, "quantity"] * float(mult)
+                adjusted.loc[lot_mask, "price"] = adjusted.loc[lot_mask, "price"] / float(mult)
+
+    return adjusted
+
+
+def _parse_trade_batches(
+    csv_filepath: str,
+    corporate_splits: Optional[Dict[str, Iterable[Tuple[str, float]]]] = None,
+) -> list:
+    """Shared helper to parse CSV, apply corporate splits, and run FIFO matching."""
     df = pd.read_csv(csv_filepath)
     df.columns = df.columns.str.strip().str.lower()
 
@@ -105,12 +74,20 @@ def _parse_trade_batches(csv_filepath: str) -> list:
     df[time_col] = pd.to_datetime(df[time_col], errors='coerce')
     df = df.sort_values(by=time_col).reset_index(drop=True)
 
+    # Adjust historical pre-ex-date lots for splits/bonuses before FIFO matching
+    df = _apply_corporate_splits(
+        df=df,
+        symbol_col=symbol_col,
+        time_col=time_col,
+        corporate_splits=corporate_splits,
+    )
+
     trade_batches = []
     batch_counter = 0
     open_batches = collections.defaultdict(collections.deque)
 
     for _, row in df.iterrows():
-        symbol = row[symbol_col]
+        symbol = str(row[symbol_col]).strip().upper()
         t_type = str(row[type_col]).strip().lower()
         qty = float(row['quantity'])
         price = float(row['price'])
@@ -152,13 +129,16 @@ def _parse_trade_batches(csv_filepath: str) -> list:
 
 
 def process_closed_tradebook(
-    csv_filepath: str, segment: str = 'intraday', exchange: str = 'NSE'
+    csv_filepath: str,
+    segment: str = 'intraday',
+    exchange: str = 'NSE',
+    corporate_splits: Optional[Dict[str, Iterable[Tuple[str, float]]]] = None,
 ) -> pd.DataFrame:
     """Parses Zerodha tradebook and returns CLOSED and PARTIAL_CLOSED trades
 
     with fully realized P&L, exact regulatory charges, and rounded metrics.
     """
-    trade_batches = _parse_trade_batches(csv_filepath)
+    trade_batches = _parse_trade_batches(csv_filepath, corporate_splits=corporate_splits)
     results = []
 
     for b in trade_batches:
@@ -176,13 +156,13 @@ def process_closed_tradebook(
         sell_value = round(b['sell_revenue'], 3)
 
         avg_sell_price = sell_value / effective_qty if effective_qty > 0 else 0.0
-        
+
         charge_result = calculate_zerodha_charges(
             buy_price=buy_price,
             sell_price=avg_sell_price,
             qty=effective_qty,
             segment=segment,
-            exchange=exchange
+            exchange=exchange,
         )
 
         net_pnl = charge_result['net_pnl']
@@ -192,7 +172,11 @@ def process_closed_tradebook(
 
         entry_time = b['entry_time']
         exit_time = max(b['exit_times']) if b['exit_times'] else pd.NaT
-        holding_duration = calculate_holding_duration_in_weeks(entry_time, exit_time) if pd.notna(exit_time) and pd.notna(entry_time) else ''
+        holding_duration = (
+            calculate_holding_duration_in_weeks(entry_time, exit_time)
+            if pd.notna(exit_time) and pd.notna(entry_time)
+            else ''
+        )
 
         entry_date_str = entry_time.strftime('%Y-%m-%d') if pd.notna(entry_time) else ''
         exit_date_str = exit_time.strftime('%Y-%m-%d') if pd.notna(exit_time) else ''
@@ -203,7 +187,7 @@ def process_closed_tradebook(
             'Entry Date': entry_date_str,
             'Exit Date': exit_date_str,
             'Holding Duration': holding_duration,
-            'Qty': int(effective_qty),
+            'Qty': int(round(effective_qty)),
             'Avg. Buy Cost': round(buy_price, 3),
             'Avg. Sell Cost': round(avg_sell_price, 3),
             'Buy Value': buy_value,
@@ -220,19 +204,20 @@ def process_closed_tradebook(
 def process_open_partial_tradebook(
     csv_filepath: str,
     total_capital: float = 150000.0,
-    allocation_pct: float = 0.065
+    allocation_pct: float = 0.065,
+    corporate_splits: Optional[Dict[str, Iterable[Tuple[str, float]]]] = None,
 ) -> pd.DataFrame:
     """Parses Zerodha tradebook, keeps open/partial batches separate per row,
 
     calculates allocation and risk metrics based on aggregated symbol-level totals,
-    and fetches live LTP and previous close via yfinance[cite: 1].
+    and fetches live LTP and previous close via yfinance.
     """
-    trade_batches = _parse_trade_batches(csv_filepath)
+    trade_batches = _parse_trade_batches(csv_filepath, corporate_splits=corporate_splits)
 
     # 1. Aggregate open quantities and total cost per unique symbol for portfolio metrics
     symbol_aggregates = collections.defaultdict(lambda: {
         'total_qty': 0.0,
-        'total_cost': 0.0
+        'total_cost': 0.0,
     })
 
     symbols_to_fetch = set()
@@ -246,10 +231,10 @@ def process_open_partial_tradebook(
 
     if not symbols_to_fetch:
         return pd.DataFrame(columns=[
-            'Instrument', 'status', 'entry_time', 'holding_duration', 
-            'Qty.', 'Avg. cost', 'LTP', 'Invested', 'Cur. val', 'P&L', 
-            'Net chg.', 'Day chg.', 'Allowed Investment', 'Allowed Shares', 
-            'Invested Allocation %', 'Current Value Allocation %', 'Defined SL [RISK]'
+            'Instrument', 'Status', 'Entry Date', 'Holding Duration',
+            'Qty.', 'Avg. cost', 'LTP', 'Invested', 'Cur. val', 'P&L',
+            'Net chg.', 'Day chg.', 'Allowed Investment', 'Allowed Shares',
+            'Invested Allocation %', 'Current Value Allocation %', 'Defined SL [RISK]',
         ])
 
     # Map symbols to Yahoo Finance tickers (defaulting to .NS for NSE)
@@ -275,14 +260,19 @@ def process_open_partial_tradebook(
                     ltp = float(hist['Close'].iloc[-1])
                     prev_close = float(hist['Close'].iloc[-2]) if len(hist) > 1 else ltp
             else:
-                if t_symbol in data.columns.levels[0]:
+                if isinstance(data.columns, pd.MultiIndex) and t_symbol in data.columns.levels[0]:
                     hist = data[t_symbol].dropna(subset=['Close'])
+                    if not hist.empty:
+                        ltp = float(hist['Close'].iloc[-1])
+                        prev_close = float(hist['Close'].iloc[-2]) if len(hist) > 1 else ltp
+                elif 'Close' in data.columns:
+                    hist = data.dropna(subset=['Close'])
                     if not hist.empty:
                         ltp = float(hist['Close'].iloc[-1])
                         prev_close = float(hist['Close'].iloc[-2]) if len(hist) > 1 else ltp
         except Exception:
             pass
-        
+
         symbol_price_data[symbol] = {'ltp': ltp, 'prev_close': prev_close}
 
     # 2. Compute symbol-level aggregated metrics for Allowed Investment, Allocation, and SL [RISK]
@@ -317,7 +307,7 @@ def process_open_partial_tradebook(
             'Allowed Shares': allowed_shares,
             'Invested Allocation %': invested_allocation_pct,
             'Current Value Allocation %': cur_val_allocation_pct,
-            'Defined SL [RISK]': defined_sl
+            'Defined SL [RISK]': defined_sl,
         }
 
     # 3. Build rows for each individual open/partial batch while mapping symbol-level metrics
@@ -330,9 +320,9 @@ def process_open_partial_tradebook(
         symbol = b['symbol']
         sold_qty = b['sold_qty']
         status = 'OPEN' if sold_qty == 0 else 'PARTIAL_OPEN'
-        
+
         buy_price = b['buy_price']
-        qty = int(remaining_qty)
+        qty = int(round(remaining_qty))
         avg_cost = round(buy_price, 3)
 
         p_data = symbol_price_data.get(symbol, {})
@@ -356,14 +346,18 @@ def process_open_partial_tradebook(
 
         entry_time = b['entry_time']
         entry_date_str = entry_time.strftime('%Y-%m-%d') if pd.notna(entry_time) else ''
-        holding_duration = calculate_holding_duration_in_weeks(entry_time, pd.Timestamp.now()) if pd.notna(entry_time) else 'Open'
+        holding_duration = (
+            calculate_holding_duration_in_weeks(entry_time, pd.Timestamp.now())
+            if pd.notna(entry_time)
+            else 'Open'
+        )
 
         metrics = symbol_metrics.get(symbol, {
             'Allowed Investment': 0.0,
             'Allowed Shares': 0,
             'Invested Allocation %': 0.0,
             'Current Value Allocation %': 0.0,
-            'Defined SL [RISK]': avg_cost
+            'Defined SL [RISK]': avg_cost,
         })
 
         results.append({
