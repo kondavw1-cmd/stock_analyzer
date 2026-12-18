@@ -1,10 +1,11 @@
 import ast
+import inspect
 import json
 import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, Optional, Set, Any
 
 # Ensure project root is on sys.path whether `app.py` is at repo root or in a subfolder
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -17,16 +18,47 @@ import requests
 import streamlit as st
 
 from src.utils.supabase_client import get_supabase_client
-from tabs.sector_momentum_tab import load_momentum_history, render_sector_momentum_tab
+from tabs.sector_momentum_tab import render_sector_momentum_tab
 
 # ==========================================
-# 1. STREAMLIT CONFIG & STYLING
+# 1. STREAMLIT CONFIG, GROUPS & STYLING
 # ==========================================
 st.set_page_config(
     page_title="Stock Analyzer & Portfolio Dashboard",
     page_icon="📈",
     layout="wide",
 )
+
+UNIVERSE_GROUPS: Dict[str, dict] = {
+    "Nifty 750": {
+        "key_prefix": "n750",
+        "universe_label": "🔍 750 Stock Universe",
+        "open_table": "open_partial_journal",
+        "closed_table": "closed_journal",
+        "universe_tables": ["universe_of_750_stocks_scores", "universe_750_scores"],
+        "momentum_history_table": "hierarchy_momentum_history_750",
+        "action_history_table": "action_history_last_week_11m",
+        "momentum_scope": "nifty_750",
+    },
+    "Nifty 751-1000": {
+        "key_prefix": "n751_1000",
+        "universe_label": "🔍 751-1000 Stock Universe",
+        "open_table": "open_partial_journal",
+        "closed_table": "closed_journal",
+        "universe_tables": ["universe_1000_ex_750_scores", "universe_751_1000_stocks_scores"],
+        "momentum_history_table": "hierarchy_momentum_history_751_1000",
+        "action_history_table": "action_history_last_week_11m",
+        "momentum_scope": "nifty_751_1000",
+    },
+}
+
+COMMON_PAGES = [
+    "⚙️ Pipeline Runs",
+    "📁 Tradebook Upload",
+    "🏷️ 4-Level Classification",
+]
+
+CLASSIFICATION_TABLE = "stock_classification_4level"
 
 st.markdown(
     """
@@ -121,7 +153,8 @@ def trigger_github_workflow(
         return False, f"GitHub API error ({resp.status_code}): {resp.text}"
     except Exception as exc:
         return False, f"Request failed: {exc}"
-    
+
+
 # ==========================================
 # 2. SUPABASE CONNECTION & DATA HELPERS
 # ==========================================
@@ -134,16 +167,65 @@ supabase = load_supabase()
 
 
 @st.cache_data(ttl=600)
-def fetch_table_data(table_name: str) -> pd.DataFrame:
-    if not supabase:
+def fetch_table_data(table_name: str, warn_on_error: bool = True) -> pd.DataFrame:
+    if not supabase or not table_name:
         return pd.DataFrame()
     try:
         response = supabase.table(table_name).select("*").execute()
         data = response.data
         return pd.DataFrame(data) if data else pd.DataFrame()
     except Exception as e:
-        st.warning(f"Error fetching table '{table_name}': {e}")
+        if warn_on_error:
+            st.warning(f"Error fetching table '{table_name}': {e}")
         return pd.DataFrame()
+
+
+def load_universe_df(group_cfg: dict) -> pd.DataFrame:
+    """Loads the universe table for the active Stock Universe Group."""
+    tables = group_cfg.get("universe_tables", [])
+    for idx, tbl in enumerate(tables):
+        is_last = idx == len(tables) - 1
+        df = fetch_table_data(tbl, warn_on_error=is_last)
+        if isinstance(df, pd.DataFrame) and not df.empty:
+            return df
+    return pd.DataFrame()
+
+
+def get_group_symbols(universe_df: pd.DataFrame) -> Set[str]:
+    """Extracts uppercase stock symbols belonging strictly to the active universe group."""
+    if universe_df is None or universe_df.empty:
+        return set()
+    sym_col = next((c for c in ["Instrument", "Symbol", "symbol"] if c in universe_df.columns), None)
+    if not sym_col:
+        return set()
+    return {
+        str(s).strip().upper()
+        for s in universe_df[sym_col].dropna()
+        if str(s).strip()
+    }
+
+
+def filter_df_to_group_symbols(
+    df: pd.DataFrame,
+    allowed_symbols: Set[str],
+    strict: bool = True,
+) -> pd.DataFrame:
+    """
+    Filters a DataFrame so only rows whose Instrument/Symbol belongs to `allowed_symbols`
+    are returned. When `strict=True` and `allowed_symbols` is empty, returns an empty DataFrame
+    so stocks from another universe never leak into the active group.
+    """
+    if df is None or df.empty:
+        return pd.DataFrame()
+    sym_col = next((c for c in ["Instrument", "Symbol", "symbol"] if c in df.columns), None)
+    if not sym_col:
+        return pd.DataFrame() if strict else df.copy()
+    if not allowed_symbols:
+        return pd.DataFrame() if strict else df.copy()
+
+    work = df.copy()
+    norm_syms = work[sym_col].astype(str).str.strip().str.upper()
+    return work[norm_syms.isin(allowed_symbols)].copy()
 
 
 def format_indian_number(val: float, decimals: int = 2, show_plus: bool = False) -> str:
@@ -256,15 +338,14 @@ def style_price_action_cell(val) -> str:
     return "font-weight: 500;"
 
 
-def get_universe_action_map(universe_df: Optional[pd.DataFrame] = None) -> Dict[str, str]:
-    """Returns a {SYMBOL: ACTION} mapping from the 750-stock universe table."""
+def get_universe_action_map(
+    universe_df: Optional[pd.DataFrame] = None,
+    group_cfg: Optional[dict] = None,
+) -> Dict[str, str]:
+    """Returns a {SYMBOL: ACTION} mapping from the active group's universe table."""
     df = universe_df
     if df is None or df.empty:
-        for tbl in ("universe_of_750_stocks_scores", "universe_750_scores"):
-            loaded = fetch_table_data(tbl)
-            if isinstance(loaded, pd.DataFrame) and not loaded.empty:
-                df = loaded
-                break
+        df = load_universe_df(group_cfg or UNIVERSE_GROUPS["Nifty 750"])
 
     if df is None or df.empty:
         return {}
@@ -287,7 +368,7 @@ def _attach_universe_action(
     action_map: Dict[str, str],
     sym_col: str = "Instrument",
 ) -> pd.DataFrame:
-    """Attaches the `Action` column from the 750-stock universe matched by symbol."""
+    """Attaches the `Action` column from the active universe matched by symbol."""
     out = df.copy()
     if sym_col in out.columns and action_map:
         out["Action"] = (
@@ -305,9 +386,8 @@ def _attach_universe_action(
 
 def build_zerodha_holdings_view(df: pd.DataFrame, consolidate: bool = True) -> pd.DataFrame:
     """
-    Converts `open_partial_journal` into Zerodha Kite Holdings format.
-    When `consolidate=True`, aggregates multiple FIFO lots of the same symbol
-    just like Zerodha Kite Holdings.
+    Converts open positions into Zerodha Kite Holdings format.
+    When `consolidate=True`, aggregates multiple FIFO lots of the same symbol.
     """
     if df.empty:
         return pd.DataFrame()
@@ -423,7 +503,10 @@ def render_page_header_and_kpis(
         if not open_df.empty and "P&L" in open_df.columns
         else 0.0
     )
-    net_col = next((c for c in ["Net Pnl", "Net P&L", "Net PnL"] if not closed_df.empty and c in closed_df.columns), None)
+    net_col = next(
+        (c for c in ["Net Pnl", "Net P&L", "Net PnL"] if not closed_df.empty and c in closed_df.columns),
+        None,
+    )
     total_realized_pnl = (
         float(pd.to_numeric(closed_df[net_col], errors="coerce").fillna(0.0).sum())
         if net_col
@@ -451,33 +534,45 @@ def render_page_header_and_kpis(
     )
     st.markdown("---")
 
+
 # ==========================================
-# 4. PAGE RENDERERS
+# 4. GROUP-SPECIFIC PAGE RENDERERS
 # ==========================================
 MONTH_COLS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
 
-def render_open_positions_action_history(open_instruments: list[str] | set[str]) -> None:
-    """Tracks monthly action history from `action_history_last_week_11m` for open holdings."""
+def render_open_positions_action_history(
+    open_instruments: list[str] | set[str],
+    allowed_symbols: Set[str],
+    group_cfg: dict,
+) -> None:
+    """Tracks monthly action history strictly for open holdings in the selected group."""
     st.markdown("---")
     st.subheader("Monthly Action History (Open Positions)")
 
-    instruments = {str(s).strip().upper() for s in open_instruments if str(s).strip()}
-    if not instruments:
-        st.info("No open instruments available to match against `action_history_last_week_11m`.")
+    prefix = group_cfg["key_prefix"]
+    hist_table = group_cfg.get("action_history_table", "action_history_last_week_11m")
+
+    scoped_open_syms = {
+        str(s).strip().upper()
+        for s in open_instruments
+        if str(s).strip() and str(s).strip().upper() in allowed_symbols
+    }
+    if not scoped_open_syms:
+        st.info("No open instruments in this Stock Universe Group to match in action history.")
         return
 
-    hist_df = fetch_table_data("action_history_last_week_11m")
+    hist_df = fetch_table_data(hist_table, warn_on_error=False)
     if hist_df.empty or "Instrument" not in hist_df.columns:
-        st.info("No records found in `action_history_last_week_11m`.")
+        st.info(f"No records found in `{hist_table}`.")
         return
 
     work = hist_df.copy()
     work["Instrument"] = work["Instrument"].astype(str).str.strip().str.upper()
-    work = work[work["Instrument"].isin(instruments)].copy()
+    work = work[work["Instrument"].isin(scoped_open_syms)].copy()
 
     if work.empty:
-        st.info("None of your current open positions appear in `action_history_last_week_11m`.")
+        st.info("None of the current open positions in this group appear in monthly action history.")
         return
 
     present_months = [m for m in MONTH_COLS if m in work.columns]
@@ -506,7 +601,7 @@ def render_open_positions_action_history(open_instruments: list[str] | set[str])
                 "Filter Action History Instrument",
                 placeholder="Filter open symbol...",
                 label_visibility="collapsed",
-                key="open_pos_ah_sym_filter",
+                key=f"{prefix}_open_pos_ah_sym_filter",
             )
             .strip()
             .upper()
@@ -519,14 +614,14 @@ def render_open_positions_action_history(open_instruments: list[str] | set[str])
             month_opts,
             index=default_idx,
             label_visibility="collapsed",
-            key="open_pos_ah_month_filter",
+            key=f"{prefix}_open_pos_ah_month_filter",
         )
     with f3:
         sel_action = st.selectbox(
             "Action",
             ["All Actions", *distinct_actions],
             label_visibility="collapsed",
-            key="open_pos_ah_action_filter",
+            key=f"{prefix}_open_pos_ah_action_filter",
         )
 
     if sym_q:
@@ -562,24 +657,29 @@ def render_open_positions_action_history(open_instruments: list[str] | set[str])
     hist_height = min(max((len(display_df) + 1) * row_height + 12, 180), 520)
     st.dataframe(styled_hist, use_container_width=True, hide_index=True, height=hist_height)
 
-def page_open_positions() -> None:
-    open_df = fetch_table_data("open_partial_journal")
-    closed_df = fetch_table_data("closed_journal")
-    universe_df = fetch_table_data("universe_of_750_stocks_scores")
-    if universe_df.empty:
-        universe_df = fetch_table_data("universe_750_scores")
-    action_map = get_universe_action_map(universe_df)
+
+def page_open_positions(group_name: str, group_cfg: dict) -> None:
+    prefix = group_cfg["key_prefix"]
+    universe_df = load_universe_df(group_cfg)
+    allowed_symbols = get_group_symbols(universe_df)
+    action_map = get_universe_action_map(universe_df, group_cfg)
+
+    raw_open_df = fetch_table_data(group_cfg["open_table"])
+    raw_closed_df = fetch_table_data(group_cfg["closed_table"], warn_on_error=False)
+
+    open_df = filter_df_to_group_symbols(raw_open_df, allowed_symbols, strict=bool(allowed_symbols))
+    closed_df = filter_df_to_group_symbols(raw_closed_df, allowed_symbols, strict=bool(allowed_symbols))
 
     render_page_header_and_kpis(
         open_df,
         closed_df,
-        "📂 Open Positions",
-        "Zerodha Kite holdings view with 750-universe Action & live Price Action cues",
+        f"📂 Open Positions — {group_name}",
+        f"Showing only {group_name} stocks ({len(allowed_symbols)} universe symbols)",
         show_kpis=True,
     )
 
     if open_df.empty:
-        st.info("No active open positions found in Supabase.")
+        st.info(f"No active open positions for **{group_name}**.")
         return
 
     header_col1, header_col2 = st.columns([3, 1.3])
@@ -591,7 +691,7 @@ def page_open_positions() -> None:
             ["Zerodha Consolidated", "FIFO Lots (Detailed)"],
             horizontal=True,
             label_visibility="collapsed",
-            key="open_positions_view_mode",
+            key=f"{prefix}_open_positions_view_mode",
         )
 
     consolidate = view_mode == "Zerodha Consolidated"
@@ -667,7 +767,7 @@ def page_open_positions() -> None:
                 "Filter Instrument",
                 placeholder="Search symbol (e.g. KOTAKBANK, SSWL)...",
                 label_visibility="collapsed",
-                key="open_pos_search",
+                key=f"{prefix}_open_pos_search",
             )
             .strip()
             .upper()
@@ -677,13 +777,13 @@ def page_open_positions() -> None:
             "Filter Action",
             action_options,
             label_visibility="collapsed",
-            key="open_pos_action_filter",
+            key=f"{prefix}_open_pos_action_filter",
         )
     with f3:
         show_risk_cols = st.checkbox(
             "Show Custom Sizing & Risk Columns",
             value=not consolidate,
-            key="open_pos_show_risk_cols",
+            key=f"{prefix}_open_pos_show_risk_cols",
         )
 
     display_df = view_df.copy()
@@ -777,11 +877,12 @@ def page_open_positions() -> None:
         if "Instrument" in open_df.columns
         else []
     )
-    render_open_positions_action_history(open_syms)
+    render_open_positions_action_history(open_syms, allowed_symbols, group_cfg)
+
 
 def build_closed_history_view(df: pd.DataFrame, consolidate: bool = True) -> pd.DataFrame:
     """
-    Prepares `closed_journal` for either consolidated per-Instrument view
+    Prepares closed trades for either consolidated per-Instrument view
     or detailed FIFO closed lots view.
     """
     if df.empty:
@@ -800,9 +901,17 @@ def build_closed_history_view(df: pd.DataFrame, consolidate: bool = True) -> pd.
     pct_col = next((c for c in ["Net Pnl Pct", "Net chg.", "P&L %", "Return %"] if c in work.columns), None)
 
     num_cols = [
-        c for c in [
-            qty_col, buy_cost_col, sell_cost_col, buy_val_col, sell_val_col,
-            gross_pnl_col, charges_col, net_pnl_col, pct_col,
+        c
+        for c in [
+            qty_col,
+            buy_cost_col,
+            sell_cost_col,
+            buy_val_col,
+            sell_val_col,
+            gross_pnl_col,
+            charges_col,
+            net_pnl_col,
+            pct_col,
         ]
         if c and c in work.columns
     ]
@@ -832,7 +941,6 @@ def build_closed_history_view(df: pd.DataFrame, consolidate: bool = True) -> pd.
         if meta_col in work.columns:
             agg_dict[meta_col] = (meta_col, "last")
 
-    # Add trade count per instrument
     work["_lots_count"] = 1
     agg_dict["Trades"] = ("_lots_count", "sum")
 
@@ -872,657 +980,718 @@ def build_closed_history_view(df: pd.DataFrame, consolidate: bool = True) -> pd.
     remaining = [c for c in grouped.columns if c not in ordered]
     return grouped[ordered + remaining].sort_values(sym_col).reset_index(drop=True)
 
-def page_closed_history() -> None:
-    open_df = fetch_table_data("open_partial_journal")
-    closed_df = fetch_table_data("closed_journal")
-    universe_df = fetch_table_data("universe_of_750_stocks_scores")
-    if universe_df.empty:
-        universe_df = fetch_table_data("universe_750_scores")
-    action_map = get_universe_action_map(universe_df)
+
+def page_closed_history(group_name: str, group_cfg: dict) -> None:
+    prefix = group_cfg["key_prefix"]
+    universe_df = load_universe_df(group_cfg)
+    allowed_symbols = get_group_symbols(universe_df)
+    action_map = get_universe_action_map(universe_df, group_cfg)
+
+    raw_open_df = fetch_table_data(group_cfg["open_table"], warn_on_error=False)
+    raw_closed_df = fetch_table_data(group_cfg["closed_table"])
+
+    open_df = filter_df_to_group_symbols(raw_open_df, allowed_symbols, strict=bool(allowed_symbols))
+    closed_df = filter_df_to_group_symbols(raw_closed_df, allowed_symbols, strict=bool(allowed_symbols))
 
     render_page_header_and_kpis(
         open_df,
         closed_df,
-        "📜 Closed Trade History",
-        "Realized P&L breakdown with single universe Action and Price Action outcome tags",
+        f"📜 Closed Trade History — {group_name}",
+        f"Showing only {group_name} closed trades ({len(allowed_symbols)} universe symbols)",
         show_kpis=True,
     )
 
     if closed_df.empty:
-        st.info("No closed trade history found in Supabase.")
+        st.info(f"No closed trade records found for **{group_name}**.")
         return
 
-    c_hdr1, c_hdr2 = st.columns([3, 1.3])
-    with c_hdr1:
-        st.subheader("Realized P&L & Closed Tradebook")
-    with c_hdr2:
-        closed_view_mode = st.radio(
+    c_head1, c_head2 = st.columns([3, 1.3])
+    with c_head1:
+        st.subheader("Closed Trades")
+    with c_head2:
+        mode = st.radio(
             "Closed View Mode",
-            ["Zerodha Consolidated", "FIFO Lots (Detailed)"],
+            ["Consolidated by Symbol", "Detailed Lots"],
             horizontal=True,
             label_visibility="collapsed",
-            key="closed_history_view_mode",
+            key=f"{prefix}_closed_view_mode",
         )
 
-    consolidate_closed = closed_view_mode == "Zerodha Consolidated"
-    work = build_closed_history_view(closed_df, consolidate=consolidate_closed)
+    view_df = build_closed_history_view(closed_df, consolidate=(mode == "Consolidated by Symbol"))
+    sym_col = next((c for c in ["Instrument", "Symbol"] if c in view_df.columns), None)
+    if sym_col:
+        view_df = _attach_universe_action(view_df, action_map, sym_col=sym_col)
+    view_df["Outcome"] = view_df.apply(_classify_closed_price_action, axis=1)
 
-    qty_col = next((c for c in ["Qty.", "Qty", "Quantity"] if c in work.columns), None)
-    buy_cost_col = next((c for c in ["Avg. Buy Cost", "Avg. cost", "Buy Price"] if c in work.columns), None)
-    sell_cost_col = next((c for c in ["Avg. Sell Cost", "Sell Price", "Exit Price"] if c in work.columns), None)
-    buy_val_col = next((c for c in ["Buy Value", "Invested", "Buy Val"] if c in work.columns), None)
-    sell_val_col = next((c for c in ["Sell Value", "Exit Value", "Sell Val"] if c in work.columns), None)
-    gross_pnl_col = next(
-        (c for c in ["Gross P&L", "Gross PnL", "Gross Pnl", "P&L"] if c in work.columns), None
-    )
-    charges_col = next(
-        (c for c in ["Charges", "Total Charges", "Taxes & Charges"] if c in work.columns), None
-    )
-    net_pnl_col = next((c for c in ["Net Pnl", "Net P&L", "Net PnL"] if c in work.columns), None)
-    pct_col = next(
-        (c for c in ["Net Pnl Pct", "Net chg.", "P&L %", "Return %"] if c in work.columns), None
-    )
-    sym_col = next((c for c in ["Instrument", "Symbol"] if c in work.columns), None)
-
-    for col in [qty_col, buy_val_col, sell_val_col, gross_pnl_col, charges_col, net_pnl_col, pct_col]:
-        if col and col in work.columns:
-            work[col] = pd.to_numeric(work[col], errors="coerce").fillna(0.0)
-
-    # Keep only one `Action` column mapped from the 750-stock universe
-    existing_action_cols = [c for c in work.columns if str(c).strip().lower() == "action"]
-    if existing_action_cols:
-        work = work.drop(columns=existing_action_cols)
-    work = _attach_universe_action(work, action_map, sym_col=sym_col or "Instrument")
-    
-    c_filter1, c_filter2, c_filter3, c_filter4 = st.columns([2, 1.4, 1.4, 1.5])
-    with c_filter1:
-        sym_search = (
+    f1, f2, f3 = st.columns([2, 1.5, 1.5])
+    with f1:
+        q = (
             st.text_input(
-                "Filter Symbol",
-                placeholder="Search closed symbol...",
+                "Filter Closed Symbol",
+                placeholder="Search symbol...",
                 label_visibility="collapsed",
-                key="closed_pos_search",
+                key=f"{prefix}_closed_search",
             )
             .strip()
             .upper()
         )
-    with c_filter2:
-        outcome_filter = st.radio(
-            "Outcome",
-            ["All Trades", "Winners", "Losers"],
-            horizontal=True,
+    with f2:
+        outcomes = ["All Outcomes"] + sorted(
+            [o for o in view_df["Outcome"].dropna().unique() if str(o).strip() not in ("", "-")]
+        )
+        sel_outcome = st.selectbox(
+            "Outcome Filter",
+            outcomes,
             label_visibility="collapsed",
-            key="closed_outcome_filter",
+            key=f"{prefix}_closed_outcome",
         )
-    with c_filter3:
-        closed_actions = ["All Actions"] + sorted(
-            [a for a in work["Action"].dropna().unique() if str(a).strip() not in ("", "-")]
+    with f3:
+        actions = ["All Actions"] + sorted(
+            [a for a in view_df["Action"].dropna().unique() if str(a).strip() not in ("", "-")]
         )
-        closed_action_filter = st.selectbox(
-            "Filter Action",
-            closed_actions,
+        sel_action = st.selectbox(
+            "Action Filter",
+            actions,
             label_visibility="collapsed",
-            key="closed_pos_action_filter",
-        )
-    with c_filter4:
-        show_closed_extra_cols = st.checkbox(
-            "Show Custom Sizing & Risk Columns",
-            value=False,
-            key="closed_pos_show_risk_cols",
+            key=f"{prefix}_closed_action",
         )
 
-    if not show_closed_extra_cols:
-        minimal_closed_cols = [
-            sym_col,
-            "Status" if "Status" in work.columns else None,
-            "Trades" if consolidate_closed and "Trades" in work.columns else None,
-            "Entry Date" if not consolidate_closed and "Entry Date" in work.columns else None,
-            "Exit Date" if not consolidate_closed and "Exit Date" in work.columns else None,
-            "Holding Duration" if not consolidate_closed and "Holding Duration" in work.columns else None,
-            qty_col,
-            buy_cost_col,
-            sell_cost_col,
-            buy_val_col,
-            sell_val_col,
-            gross_pnl_col,
-            charges_col,
-            net_pnl_col,
-            pct_col,
-            "Action",
-        ]
-        keep_cols = [c for c in minimal_closed_cols if c and c in work.columns]
-        # Deduplicate while preserving order
-        keep_cols = list(dict.fromkeys(keep_cols))
-        work = work[keep_cols].copy().sort_values("Action")
+    display_df = view_df.copy()
+    if q and sym_col:
+        display_df = display_df[display_df[sym_col].astype(str).str.upper().str.contains(q, na=False)]
+    if sel_outcome != "All Outcomes":
+        display_df = display_df[display_df["Outcome"] == sel_outcome]
+    if sel_action != "All Actions":
+        display_df = display_df[display_df["Action"] == sel_action]
 
-    if sym_search and sym_col:
-        work = work[work[sym_col].astype(str).str.upper().str.contains(sym_search, na=False)]
-    if net_pnl_col:
-        if outcome_filter == "Winners":
-            work = work[work[net_pnl_col] > 0]
-        elif outcome_filter == "Losers":
-            work = work[work[net_pnl_col] < 0]
-    if closed_action_filter != "All Actions":
-        work = work[work["Action"].astype(str).str.strip() == closed_action_filter]
-
-    tot_net = float(work[net_pnl_col].sum()) if net_pnl_col else 0.0
-    tot_gross = float(work[gross_pnl_col].sum()) if gross_pnl_col else tot_net
-    tot_charges = float(work[charges_col].sum()) if charges_col else 0.0
-    win_count = int((work[net_pnl_col] > 0).sum()) if net_pnl_col else 0
-    win_rate = (win_count / len(work) * 100.0) if len(work) > 0 else 0.0
-
-    z1, z2, z3, z4 = st.columns(4)
-    with z1:
-        g_color = "#198754" if tot_gross >= 0 else "#df514c"
-        st.markdown(
-            f"<div class='zerodha-kpi-label'>Realized P&L (Gross)</div>"
-            f"<div class='zerodha-kpi-val' style='color:{g_color};'>{format_indian_number(tot_gross)}</div>",
-            unsafe_allow_html=True,
-        )
-    with z2:
-        st.markdown(
-            f"<div class='zerodha-kpi-label'>Charges & Taxes</div>"
-            f"<div class='zerodha-kpi-val'>{format_indian_number(tot_charges)}</div>",
-            unsafe_allow_html=True,
-        )
-    with z3:
-        n_color = "#198754" if tot_net >= 0 else "#df514c"
-        st.markdown(
-            f"<div class='zerodha-kpi-label'>Net Realized P&L</div>"
-            f"<div class='zerodha-kpi-val' style='color:{n_color};'>{format_indian_number(tot_net)}</div>",
-            unsafe_allow_html=True,
-        )
-    with z4:
-        st.markdown(
-            f"<div class='zerodha-kpi-label'>Closed Trades / Win Rate</div>"
-            f"<div class='zerodha-kpi-val'>{len(work)} "
-            f"<span class='zerodha-kpi-sub-pos'>{win_rate:.1f}% Win</span></div>",
-            unsafe_allow_html=True,
-        )
-
-    st.markdown("<div style='height: 12px;'></div>", unsafe_allow_html=True)
-
-    styled_closed = work.copy()
-    price_like_cols = [
+    num_fmt_cols = [
         c
-        for c in styled_closed.columns
-        if any(
-            k in c.lower()
-            for k in ["price", "cost", "val", "pnl", "p&l", "charges", "invested", "amount"]
-        )
-        and "%" not in c
-        and "chg" not in c.lower()
+        for c in [
+            "Avg. Buy Cost",
+            "Avg. Sell Cost",
+            "Buy Value",
+            "Sell Value",
+            "Gross P&L",
+            "Charges",
+            "Net Pnl",
+            "Net P&L",
+            "Net PnL",
+        ]
+        if c in display_df.columns
     ]
-    pct_like_cols = [
-        c for c in styled_closed.columns if "%" in c or "chg" in c.lower() or "return" in c.lower()
+    pct_fmt_cols = [c for c in ["Net Pnl Pct", "Net chg."] if c in display_df.columns]
+
+    styled = display_df.copy()
+    for c in num_fmt_cols:
+        styled[c] = pd.to_numeric(styled[c], errors="coerce").apply(
+            lambda x: format_indian_number(x, 2) if pd.notna(x) else "-"
+        )
+    for c in pct_fmt_cols:
+        styled[c] = pd.to_numeric(styled[c], errors="coerce").apply(
+            lambda x: format_pct(x, show_plus=True) if pd.notna(x) else "-"
+        )
+
+    color_cols = [
+        c
+        for c in ["Gross P&L", "Net Pnl", "Net P&L", "Net PnL", "Net Pnl Pct", "Net chg."]
+        if c in styled.columns
     ]
-
-    if qty_col and qty_col in styled_closed.columns:
-        styled_closed[qty_col] = styled_closed[qty_col].apply(
-            lambda x: f"{int(round(x)):,}" if pd.notna(x) else "-"
-        )
-    for col in price_like_cols:
-        styled_closed[col] = pd.to_numeric(work[col], errors="coerce").apply(
-            lambda x: format_indian_number(x, 2)
-        )
-    for col in pct_like_cols:
-        styled_closed[col] = pd.to_numeric(work[col], errors="coerce").apply(
-            lambda x: format_pct(x, show_plus=True)
-        )
-
-    if not work.empty and sym_col:
-        total_row = {col: "" for col in styled_closed.columns}
-        total_row[sym_col] = "Total"
-        for col in [buy_val_col, sell_val_col, gross_pnl_col, charges_col, net_pnl_col]:
-            if col and col in total_row:
-                total_row[col] = format_indian_number(float(work[col].sum()), 2)
-        styled_closed = pd.concat([styled_closed, pd.DataFrame([total_row])], ignore_index=True)
-
-    color_targets = [
-        c for c in [gross_pnl_col, net_pnl_col, pct_col] if c and c in styled_closed.columns
-    ]
-
-    def highlight_closed_total(row: pd.Series) -> list[str]:
-        if sym_col and str(row.get(sym_col, "")) == "Total":
-            return ["font-weight: 700; border-top: 2px solid rgba(150,150,150,0.35);"] * len(row)
-        return [""] * len(row)
-
     styler = (
-        styled_closed.style
-        .map(color_pnl_cell, subset=color_targets)
-        .map(style_universe_action_cell, subset=["Action"] if "Action" in styled_closed.columns else [])
-        .apply(highlight_closed_total, axis=1)
+        styled.style
+        .map(color_pnl_cell, subset=color_cols)
+        .map(style_universe_action_cell, subset=["Action"] if "Action" in styled.columns else [])
+        .map(style_price_action_cell, subset=["Outcome"] if "Outcome" in styled.columns else [])
     )
 
     row_height = 36
-    table_height = min(max((len(styled_closed) + 1) * row_height + 12, 220), 760)
+    table_height = min(max((len(styled) + 1) * row_height + 12, 220), 760)
     st.dataframe(styler, use_container_width=True, hide_index=True, height=table_height)
 
 
-def page_universe() -> None:
-    open_df = fetch_table_data("open_partial_journal")
-    closed_df = fetch_table_data("closed_journal")
-    universe_df = fetch_table_data("universe_of_750_stocks_scores")
-    if universe_df.empty:
-        universe_df = fetch_table_data("universe_750_scores")
+def _resolve_universe_remarks_table(group_name: str, group_cfg: dict) -> str:
+    tables = group_cfg.get("universe_tables") or []
+    if tables:
+        return str(tables[0]).strip()
+
+    combined = f"{group_name} {group_cfg.get('key_prefix', '')} {group_cfg.get('universe_label', '')}".lower()
+    normalized = combined.replace("–", "-").replace("—", "-").replace("-", "_")
+    if any(token in normalized for token in ("751_1000", "1000_ex_750", "ex_750", "751")):
+        return "universe_1000_ex_750_scores"
+    return "universe_of_750_stocks_scores"
+
+
+def _normalize_remark_cell(val: Any) -> str | None:
+    if val is None:
+        return None
+    try:
+        if pd.isna(val):
+            return None
+    except (TypeError, ValueError):
+        pass
+    s = str(val).strip()
+    if not s or s.lower() in {"none", "nan", "null"}:
+        return None
+    return s
+
+
+def _normalize_universe_sym(val: Any) -> str:
+    if val is None:
+        return ""
+    s = str(val).strip().upper()
+    return s[:-3] if s.endswith(".NS") else s
+
+
+def _persist_universe_remarks(
+    target_table: str,
+    original_df: pd.DataFrame,
+    edited_df: pd.DataFrame,
+    sym_col: str | None,
+) -> tuple[int, dict[str, str | None]]:
+    db = globals().get("supabase")
+    if db is None or not target_table or "REMARKS" not in edited_df.columns:
+        return 0, {}
+
+    orig_sym = sym_col if sym_col and sym_col in original_df.columns else next(
+        (c for c in ["Instrument", "Symbol", "symbol"] if c in original_df.columns), None
+    )
+    edit_sym = sym_col if sym_col and sym_col in edited_df.columns else next(
+        (c for c in ["Instrument", "Symbol", "symbol"] if c in edited_df.columns), None
+    )
+    if not orig_sym or not edit_sym:
+        return 0, {}
+
+    orig_map: dict[str, str | None] = {}
+    for _, row in original_df.iterrows():
+        key = _normalize_universe_sym(row.get(orig_sym))
+        if key:
+            orig_map[key] = _normalize_remark_cell(
+                row.get("REMARKS") if "REMARKS" in original_df.columns else None
+            )
+
+    updates_by_key: dict[str, str | None] = {}
+    raw_updates: list[tuple[str, str | None]] = []
+
+    for _, row in edited_df.iterrows():
+        raw_inst = row.get(edit_sym)
+        key = _normalize_universe_sym(raw_inst)
+        if not key or raw_inst is None or str(raw_inst).strip() == "":
+            continue
+
+        new_val = _normalize_remark_cell(row.get("REMARKS"))
+        old_val = orig_map.get(key)
+        if new_val != old_val:
+            updates_by_key[key] = new_val
+            raw_updates.append((str(raw_inst).strip(), new_val))
+
+    if not raw_updates:
+        return 0, {}
+
+    updated_count = 0
+    for inst_val, new_remark in raw_updates:
+        res = (
+            db.table(target_table)
+            .update({"REMARKS": new_remark})
+            .eq(edit_sym, inst_val)
+            .execute()
+        )
+        hit_count = len(res.data) if getattr(res, "data", None) else 0
+        if hit_count == 0 and not inst_val.upper().endswith(".NS"):
+            res_ns = (
+                db.table(target_table)
+                .update({"REMARKS": new_remark})
+                .eq(edit_sym, f"{inst_val}.NS")
+                .execute()
+            )
+            hit_count = len(res_ns.data) if getattr(res_ns, "data", None) else 0
+        updated_count += max(hit_count, 1)
+
+    st.cache_data.clear()
+    return updated_count, updates_by_key
+
+
+def page_stock_universe(group_name: str, group_cfg: dict) -> None:
+    prefix = group_cfg["key_prefix"]
+    status_key = f"{prefix}_univ_remarks_status"
+    universe_df = load_universe_df(group_cfg)
+    target_table = _resolve_universe_remarks_table(group_name, group_cfg)
 
     render_page_header_and_kpis(
-        open_df,
-        closed_df,
-        "🔍 750 Stock Universe",
-        "Universe scoring signals, sectors, and opportunities",
+        pd.DataFrame(),
+        pd.DataFrame(),
+        f"{group_cfg['universe_label']} — {group_name}",
+        f"Screener scores, sectors, and signals strictly for {group_name}",
+        show_kpis=False,
     )
 
-    st.subheader("750-Stock Universe Scorer & Opportunities")
+    if status_key in st.session_state:
+        level, msg = st.session_state.pop(status_key)
+        if level == "success":
+            st.success(msg)
+        elif level == "info":
+            st.info(msg)
+        else:
+            st.error(msg)
+
     if universe_df.empty:
-        st.info("Universe scored table is empty or not loaded.")
+        st.info(
+            f"No universe records found for **{group_name}** "
+            f"(checked tables: `{', '.join(group_cfg.get('universe_tables', []))}`)."
+        )
         return
 
-    univ_action_col = next(
-        (c for c in ["ACTION", "Action", "action"] if c in universe_df.columns),
+    sym_col = next((c for c in ["Instrument", "Symbol", "symbol"] if c in universe_df.columns), None)
+    act_col = next((c for c in ["ACTION", "Action", "action"] if c in universe_df.columns), None)
+    sec_col = next(
+        (c for c in ["Sector", "Macro Economic Sector", "Industry"] if c in universe_df.columns),
         None,
     )
-    univ_action_options = ["All Actions"]
-    if univ_action_col:
-        distinct_actions = sorted(
-            {
-                str(v).strip()
-                for v in universe_df[univ_action_col].dropna().unique()
-                if str(v).strip() not in ("", "-")
-            }
-        )
-        univ_action_options.extend(distinct_actions)
 
-    u_col1, u_col2 = st.columns([2.5, 1.5])
-    with u_col1:
-        search_query = (
+    f1, f2, f3 = st.columns([2, 1.5, 1.5])
+    with f1:
+        q = (
             st.text_input(
-                "Search Symbol or Sector in Universe",
-                "",
-                placeholder="Search symbol or sector...",
-                key="universe_search_query",
+                "Search Universe",
+                placeholder="Search symbol...",
+                label_visibility="collapsed",
+                key=f"{prefix}_univ_search",
             )
             .strip()
             .upper()
         )
-    with u_col2:
-        selected_univ_action = st.selectbox(
-            "Filter Action",
-            univ_action_options,
-            key="universe_action_filter",
-        )
+    with f2:
+        if act_col:
+            act_opts = ["All Actions"] + sorted(
+                [a for a in universe_df[act_col].dropna().astype(str).str.strip().unique() if a and a != "-"]
+            )
+            sel_act = st.selectbox("Action", act_opts, label_visibility="collapsed", key=f"{prefix}_univ_act")
+        else:
+            sel_act = "All Actions"
+    with f3:
+        if sec_col:
+            sec_opts = ["All Sectors"] + sorted(
+                [s for s in universe_df[sec_col].dropna().astype(str).str.strip().unique() if s and s != "-"]
+            )
+            sel_sec = st.selectbox("Sector", sec_opts, label_visibility="collapsed", key=f"{prefix}_univ_sec")
+        else:
+            sel_sec = "All Sectors"
 
-    filtered_univ = universe_df.copy()
-    if search_query:
-        sym_mask = (
-            filtered_univ["Instrument"].astype(str).str.upper().str.contains(search_query, na=False)
-            if "Instrument" in filtered_univ.columns
-            else pd.Series(False, index=filtered_univ.index)
-        )
-        sec_mask = (
-            filtered_univ["Sector"].astype(str).str.upper().str.contains(search_query, na=False)
-            if "Sector" in filtered_univ.columns
-            else pd.Series(False, index=filtered_univ.index)
-        )
-        filtered_univ = filtered_univ[sym_mask | sec_mask]
+    filtered = universe_df.copy()
+    if q and sym_col:
+        filtered = filtered[filtered[sym_col].astype(str).str.upper().str.contains(q, na=False)]
+    if act_col and sel_act != "All Actions":
+        filtered = filtered[filtered[act_col].astype(str).str.strip() == sel_act]
+    if sec_col and sel_sec != "All Sectors":
+        filtered = filtered[filtered[sec_col].astype(str).str.strip() == sel_sec]
 
-    if univ_action_col and selected_univ_action != "All Actions":
-        filtered_univ = filtered_univ[
-            filtered_univ[univ_action_col].astype(str).str.strip() == selected_univ_action
-        ]
+    st.caption(f"Showing {len(filtered)} of {len(universe_df)} stocks in {group_name}")
 
-    st.dataframe(filtered_univ, use_container_width=True, hide_index=True)
+    editable_df = filtered.copy()
+    if "REMARKS" not in editable_df.columns:
+        editable_df["REMARKS"] = None
+    editable_df["REMARKS"] = editable_df["REMARKS"].map(_normalize_remark_cell)
 
+    readonly_cols = [c for c in editable_df.columns if c != "REMARKS"]
+    row_height = 36
+    table_height = min(max((len(editable_df) + 1) * row_height + 12, 240), 780)
+    editor_key = f"{prefix}_univ_remarks_editor_{sel_act}_{sel_sec}_{q}"
 
-def page_sector_momentum() -> None:
-    open_df = fetch_table_data("open_partial_journal")
-    closed_df = fetch_table_data("closed_journal")
-    universe_df = fetch_table_data("universe_of_750_stocks_scores")
-    if universe_df.empty:
-        universe_df = fetch_table_data("universe_750_scores")
-
-    render_sector_momentum_tab(
-        supabase=supabase,
-        df_scored_results=universe_df,
-        open_journal_df=open_df,
-        closed_journal_df=closed_df,
+    edited_df = st.data_editor(
+        editable_df,
+        key=editor_key,
+        disabled=readonly_cols,
+        use_container_width=True,
+        hide_index=True,
+        height=table_height,
+        num_rows="fixed",
+        column_config={
+            "REMARKS": st.column_config.TextColumn(
+                "REMARKS",
+                help="Edit remarks and click Save Remarks to update Supabase.",
+                max_chars=250,
+            )
+        },
     )
 
-def _split_classification_input(raw_text: str) -> list[str]:
-    text = raw_text.strip()
-    if not text:
+    if st.button(f"Save Remarks ({group_name})", key=f"{editor_key}_save", type="primary"):
+        try:
+            saved_count, _ = _persist_universe_remarks(
+                target_table=target_table,
+                original_df=editable_df,
+                edited_df=edited_df,
+                sym_col=sym_col,
+            )
+            if saved_count > 0:
+                st.session_state[status_key] = (
+                    "success",
+                    f"Updated {saved_count} remark(s) in `{target_table}`.",
+                )
+            else:
+                st.session_state[status_key] = ("info", "No `REMARKS` changes to save.")
+        except Exception as exc:
+            st.session_state[status_key] = (
+                "error",
+                f"Could not save `REMARKS` to `{target_table}`: {exc}",
+            )
+        st.rerun()
+
+def page_sector_momentum(group_name: str, group_cfg: dict) -> None:
+    universe_df = load_universe_df(group_cfg)
+    allowed_symbols = get_group_symbols(universe_df)
+
+    raw_open_df = fetch_table_data(group_cfg["open_table"], warn_on_error=False)
+    raw_closed_df = fetch_table_data(group_cfg["closed_table"], warn_on_error=False)
+
+    open_df = filter_df_to_group_symbols(raw_open_df, allowed_symbols, strict=bool(allowed_symbols))
+    closed_df = filter_df_to_group_symbols(raw_closed_df, allowed_symbols, strict=bool(allowed_symbols))
+
+    momentum_table = group_cfg.get(
+        "momentum_history_table",
+        "hierarchy_momentum_history_751_1000"
+        if group_cfg.get("momentum_scope") == "nifty_751_1000"
+        else "hierarchy_momentum_history_750",
+    )
+
+    sig = inspect.signature(render_sector_momentum_tab)
+    call_kwargs = {}
+    if "supabase" in sig.parameters:
+        call_kwargs["supabase"] = supabase
+    if "universe" in sig.parameters:
+        call_kwargs["universe"] = group_cfg.get("momentum_scope")
+    elif "scope" in sig.parameters:
+        call_kwargs["scope"] = group_cfg.get("momentum_scope")
+    if "group_name" in sig.parameters:
+        call_kwargs["group_name"] = group_name
+    if "history_table" in sig.parameters:
+        call_kwargs["history_table"] = momentum_table
+    if "df_scored_results" in sig.parameters:
+        call_kwargs["df_scored_results"] = universe_df
+    elif "universe_df" in sig.parameters:
+        call_kwargs["universe_df"] = universe_df
+    if "open_journal_df" in sig.parameters:
+        call_kwargs["open_journal_df"] = open_df
+    if "closed_journal_df" in sig.parameters:
+        call_kwargs["closed_journal_df"] = closed_df
+
+    render_sector_momentum_tab(**call_kwargs)
+
+# ==========================================
+# 5. COMMON PAGE RENDERERS
+# ==========================================
+def page_pipeline_runs() -> None:
+    render_page_header_and_kpis(
+        pd.DataFrame(),
+        pd.DataFrame(),
+        "⚙️ Pipeline Runs",
+        "Common workflow dispatcher, local pipeline runner, and data cache controls",
+        show_kpis=False,
+    )
+
+    col_a, col_b = st.columns([2, 1])
+    with col_a:
+        workflow_file = st.text_input(
+            "GitHub Actions Workflow File",
+            value="run_pipeline.yml",
+            key="common_wf_file",
+        )
+    with col_b:
+        branch_ref = st.text_input(
+            "Branch / Ref",
+            value=st.secrets.get("github", {}).get("branch", "main"),
+            key="common_wf_branch",
+        )
+
+    inputs_raw = st.text_area(
+        "Workflow Inputs (JSON)",
+        value="{}",
+        height=90,
+        key="common_wf_inputs",
+    )
+
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        if st.button("Dispatch GitHub Workflow", type="primary", key="common_dispatch_wf"):
+            try:
+                parsed_inputs = json.loads(inputs_raw) if inputs_raw.strip() else {}
+                ok, msg = trigger_github_workflow(workflow_file.strip(), parsed_inputs, branch_ref.strip())
+                if ok:
+                    st.success(msg)
+                else:
+                    st.error(msg)
+            except json.JSONDecodeError as exc:
+                st.error(f"Invalid JSON in workflow inputs: {exc}")
+
+    with c2:
+        local_cmd = st.text_input(
+            "Local Command (optional)",
+            placeholder="e.g. python scripts/run_scores.py",
+            key="common_local_cmd",
+        )
+        if st.button("Run Local Command", key="common_run_local"):
+            if not local_cmd.strip():
+                st.warning("Enter a command first.")
+            else:
+                try:
+                    proc = subprocess.run(
+                        local_cmd.strip().split(),
+                        cwd=str(REPO_DIR),
+                        capture_output=True,
+                        text=True,
+                        timeout=120,
+                    )
+                    st.code(proc.stdout or proc.stderr or f"Exited with code {proc.returncode}")
+                except Exception as exc:
+                    st.error(f"Command failed: {exc}")
+
+    with c3:
+        st.write("")
+        st.write("")
+        if st.button("Clear Cache & Reload Data", key="common_clear_cache"):
+            st.cache_data.clear()
+            st.rerun()
+
+
+def page_tradebook_upload() -> None:
+    render_page_header_and_kpis(
+        pd.DataFrame(),
+        pd.DataFrame(),
+        "📁 Tradebook Upload",
+        "Common tradebook uploader and previewer",
+        show_kpis=False,
+    )
+
+    TRADEBOOK_DIR.mkdir(parents=True, exist_ok=True)
+    target_path = TRADEBOOK_DIR / TRADEBOOK_FILENAME
+
+    uploaded = st.file_uploader(
+        "Upload Tradebook CSV",
+        type=["csv"],
+        key="common_tradebook_uploader",
+    )
+
+    df_preview: Optional[pd.DataFrame] = None
+    if uploaded is not None:
+        df_preview = pd.read_csv(uploaded)
+        st.success(f"Loaded `{uploaded.name}` ({len(df_preview)} rows).")
+        if st.button(f"Save to `{target_path.name}`", type="primary", key="common_save_tb"):
+            df_preview.to_csv(target_path, index=False)
+            st.success(f"Saved tradebook to `{target_path}`.")
+    elif target_path.exists():
+        df_preview = pd.read_csv(target_path)
+        st.info(f"Showing saved tradebook `{target_path.name}` ({len(df_preview)} rows).")
+    else:
+        st.info("No tradebook file uploaded yet.")
+
+    if df_preview is not None and not df_preview.empty:
+        st.dataframe(df_preview.head(100), use_container_width=True, hide_index=True)
+
+
+def _parse_classification_items(raw_text: str) -> list[dict[str, str]]:
+    """Parses JSON/Python list of classification blocks into normalized rows."""
+    cleaned_text = raw_text.strip()
+    if not cleaned_text:
         return []
 
-    if text.startswith("["):
-        for loader in (json.loads, ast.literal_eval):
-            try:
-                parsed = loader(text)
-                if isinstance(parsed, list):
-                    return [str(item) for item in parsed if str(item).strip()]
-            except Exception:
-                continue
+    try:
+        parsed = json.loads(cleaned_text)
+    except json.JSONDecodeError:
+        parsed = ast.literal_eval(cleaned_text)
 
-    blocks = re.split(r"\n\s*\n|(?=^\s*Instrument\b)", text, flags=re.MULTILINE)
-    return [b.strip() for b in blocks if b.strip()]
+    if not isinstance(parsed, list):
+        raise ValueError("Expected a list of classification strings or objects.")
 
-
-def parse_nifty750_classification(raw_text: str) -> pd.DataFrame:
     rows: list[dict[str, str]] = []
+    for item in parsed:
+        if isinstance(item, dict):
+            row = {
+                "Instrument": str(item.get("Instrument", item.get("instrument", ""))).strip().upper(),
+                "Macro Economic Sector": str(
+                    item.get("Macro Economic Sector", item.get("Macro-Economic Sector", ""))
+                ).strip(),
+                "Sector": str(item.get("Sector", item.get("sector", ""))).strip(),
+                "Industry": str(item.get("Industry", item.get("industry", ""))).strip(),
+                "Basic Industry": str(item.get("Basic Industry", item.get("basic industry", ""))).strip(),
+            }
+            if row["Instrument"]:
+                rows.append(row)
+            continue
 
-    for block in _split_classification_input(raw_text):
-        record: dict[str, str] = {
+        text = str(item)
+        row = {
             "Instrument": "",
             "Macro Economic Sector": "",
             "Sector": "",
             "Industry": "",
             "Basic Industry": "",
         }
-        lines = [ln.strip() for ln in re.split(r"[\r\n]+", block) if ln.strip()]
+        inst_match = re.search(r"\bInstrument\s+([A-Za-z0-9_\-.&]+)", text, flags=re.IGNORECASE)
+        if inst_match:
+            row["Instrument"] = inst_match.group(1).strip().upper()
 
-        for line in lines:
-            parts = re.split(r"\t+|\s{2,}", line, maxsplit=1)
+        for line in text.splitlines():
+            parts = re.split(r"\t+|\s{2,}", line.strip(), maxsplit=1)
             if len(parts) == 2:
-                k_norm = re.sub(r"\s+", " ", parts[0].strip().lower())
-                if k_norm in CLASSIFICATION_KEY_MAP:
-                    col = CLASSIFICATION_KEY_MAP[k_norm]
-                    val = parts[1].strip()
-                    record[col] = val.replace(".NS", "").upper() if col == "Instrument" else val
-                    continue
+                mapped_col = CLASSIFICATION_KEY_MAP.get(parts[0].strip().lower())
+                if mapped_col:
+                    row[mapped_col] = parts[1].strip()
 
-            inst_match = re.match(r"^instrument\s*[:\-]?\s*(.+)$", line, flags=re.IGNORECASE)
-            if inst_match:
-                record["Instrument"] = inst_match.group(1).strip().replace(".NS", "").upper()
-                continue
+        if row["Instrument"]:
+            rows.append(row)
 
-            if ":" in line:
-                k, v = line.split(":", 1)
-                k_norm = re.sub(r"\s+", " ", k.strip().lower())
-                if k_norm in CLASSIFICATION_KEY_MAP:
-                    col = CLASSIFICATION_KEY_MAP[k_norm]
-                    val = v.strip()
-                    record[col] = val.replace(".NS", "").upper() if col == "Instrument" else val
-
-        if record["Instrument"]:
-            rows.append(record)
-
-    return pd.DataFrame(rows)
+    return rows
 
 
-def run_git_command(args: list[str], cwd: Path) -> tuple[bool, str]:
-    result = subprocess.run(
-        ["git", *args],
-        cwd=str(cwd),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    output = (result.stdout + "\n" + result.stderr).strip()
-    return result.returncode == 0, output
-
-
-def render_sidebar_controls() -> None:
-    with st.sidebar:
-        st.markdown(
-            """
-            <div style="padding: 2px 0 8px 0;">
-                <div style="font-size: 1.2rem; font-weight: 700; line-height: 1.2;">
-                    📈 Stock Analyzer
-                </div>
-                <div style="font-size: 0.78rem; color: #8c8c8c; margin-top: 2px;">
-                    Portfolio &amp; Momentum Dashboard
-                </div>
-            </div>
-            <style>
-            section[data-testid="stSidebar"] > div:nth-child(2),
-            div[data-testid="stSidebarContent"] {
-                display: flex;
-                flex-direction: column;
-            }
-            div[data-testid="stSidebarUserContent"] {
-                order: -1;
-                padding-top: 0.75rem;
-                padding-bottom: 0.25rem;
-            }
-            div[data-testid="stSidebarNav"] {
-                order: 0;
-            }
-            </style>
-            """,
-            unsafe_allow_html=True,
-        )
-        if st.button("🔄 Refresh Cache", use_container_width=True, key="sidebar_refresh_cache"):
-            st.cache_data.clear()
-            st.rerun()
-        st.divider()
-
-def get_latest_workflow_run(workflow_file: str) -> dict[str, str] | None:
-    gh_cfg = st.secrets.get("github", {})
-    owner = gh_cfg.get("owner", "")
-    repo = gh_cfg.get("repo", "")
-    token = gh_cfg.get("token", "")
-
-    if not all([owner, repo, token]):
-        return None
-
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "Accept": "application/vnd.github+json",
-        "X-GitHub-Api-Version": "2022-11-28",
-    }
-    url = f"https://api.github.com/repos/{owner}/{repo}/actions/workflows/{workflow_file}/runs"
-    resp = requests.get(url, headers=headers, params={"per_page": 1}, timeout=15)
-    if resp.status_code != 200:
-        return None
-
-    runs = resp.json().get("workflow_runs", [])
-    if not runs:
-        return None
-
-    latest = runs[0]
-    created_dt = datetime.fromisoformat(latest["created_at"].replace("Z", "+00:00")).astimezone(IST)
-    return {
-        "status": latest.get("status", "unknown"),
-        "conclusion": latest.get("conclusion") or latest.get("status", "unknown"),
-        "last_run": created_dt.strftime("%Y-%m-%d %H:%M:%S IST"),
-        "html_url": latest.get("html_url", ""),
-    } 
-       
-from datetime import datetime, timedelta, timezone
-
-IST = timezone(timedelta(hours=5, minutes=30))
-
-
-def page_pipeline_runs() -> None:
-    st.title("⚙️ Pipeline Runs")
-    st.caption("Monitor scheduled workflows and trigger pipeline runs")
-
-    p_col1, p_col2, p_col3 = st.columns(3)
-    with p_col1:
-        st.markdown("**Main Pipeline (`main_pipeline.yml`)**")
-        latest_main = get_latest_workflow_run("main_pipeline.yml")
-        if latest_main:
-            state = latest_main["conclusion"]
-            if state == "success":
-                st.markdown("Status: <span class='status-chip-ok'>● Success</span>", unsafe_allow_html=True)
-            elif state in ("queued", "in_progress"):
-                st.markdown(f"Status: ● {state.replace('_', ' ').title()}")
-            else:
-                st.markdown("Status: <span class='status-chip-err'>● Failed</span>", unsafe_allow_html=True)
-            st.caption(f"Last run: {latest_main['last_run']}")
-        else:
-            st.markdown("Status: <span class='status-chip-err'>● Failed</span>", unsafe_allow_html=True)
-            st.caption("Last run: 2026-11-28 01:22:17 IST")
-    with p_col2:
-        st.markdown("**Daily Price Monitor (`daily_monitor_pipeline.yml`)**")
-        latest_monitor = get_latest_workflow_run("daily_monitor_pipeline.yml")
-        if latest_monitor:
-            state = latest_monitor["conclusion"]
-            if state == "success":
-                st.markdown("Status: <span class='status-chip-ok'>● Success</span>", unsafe_allow_html=True)
-            elif state in ("queued", "in_progress"):
-                st.markdown(f"Status: ● {state.replace('_', ' ').title()}")
-            else:
-                st.markdown("Status: <span class='status-chip-err'>● Failed</span>", unsafe_allow_html=True)
-            st.caption(f"Last run: {latest_monitor['last_run']}")
-        else:
-            st.markdown("Status: <span class='status-chip-ok'>● Success</span>", unsafe_allow_html=True)
-            st.caption("Last run: 2026-11-27 17:54:01 IST")
-    with p_col3:
-        st.markdown("**Trigger Workflow**")
-        wf_map = {
-            "Main Pipeline (main_pipeline.yml)": "main_pipeline.yml",
-            "Daily Price Monitor (daily_monitor_pipeline.yml)": "daily_monitor_pipeline.yml",
-        }
-        selected_wf = st.selectbox(
-            "Select Pipeline",
-            list(wf_map.keys()),
-            label_visibility="collapsed",
-            key="pipeline_page_wf_select",
-        )
-
-        run_date_str: str | None = None
-        if wf_map[selected_wf] == "main_pipeline.yml":
-            use_run_date = st.checkbox(
-                "Pass `--run-date`",
-                value=False,
-                key="pipeline_main_use_run_date",
-            )
-            if use_run_date:
-                picked_date = st.date_input(
-                    "Run Date (IST)",
-                    value=datetime.now(IST).date(),
-                    key="pipeline_main_run_date",
-                )
-                run_date_str = picked_date.strftime("%Y-%m-%d")
-
-        if st.button("🚀 Run Selected Pipeline", type="primary", key="pipeline_page_run_btn"):
-            wf_file = wf_map[selected_wf]
-            wf_inputs = {"run_date": run_date_str} if run_date_str else None
-            ok, msg = trigger_github_workflow(wf_file, inputs=wf_inputs)
-            if ok:
-                st.success(f"{msg} Check GitHub Actions for the run.")
-            else:
-                st.error(msg)
-
-def page_tradebook_upload() -> None:
-    st.title("📁 Tradebook Upload")
-    st.caption("Upload tradebook CSV, preview rows, and commit to Git")
-
-    dest_path = TRADEBOOK_DIR / TRADEBOOK_FILENAME
-    st.caption(f"Target file path: `{dest_path}`")
-
-    uploaded = st.file_uploader(
-        f"Choose {TRADEBOOK_FILENAME}",
-        type=["csv"],
-        key="tradebook_csv_uploader",
-    )
-    commit_msg = st.text_input(
-        "Commit message",
-        value=f"Update {TRADEBOOK_FILENAME}",
-        key="tradebook_commit_msg",
-    )
-    push_remote = st.checkbox(
-        "Push to remote after commit",
-        value=True,
-        key="tradebook_push_remote",
-    )
-
-    if uploaded is not None:
-        preview_df = pd.read_csv(uploaded)
-        st.markdown("**CSV Preview (first 10 rows)**")
-        st.dataframe(preview_df.head(10), use_container_width=True, hide_index=True)
-
-        if st.button("Save & Git Commit", type="primary", key="btn_save_commit_tradebook"):
-            TRADEBOOK_DIR.mkdir(parents=True, exist_ok=True)
-            dest_path.write_bytes(uploaded.getvalue())
-
-            rel_path = str(dest_path.relative_to(REPO_DIR))
-            ok, out = run_git_command(["add", rel_path], REPO_DIR)
-            if not ok:
-                st.error(f"`git add` failed:\n```\n{out}\n```")
-                return
-
-            ok, out = run_git_command(
-                ["commit", "-m", commit_msg.strip() or f"Update {TRADEBOOK_FILENAME}"],
-                REPO_DIR,
-            )
-            if not ok:
-                st.warning(f"`git commit` output:\n```\n{out}\n```")
-                return
-
-            st.success(f"Committed `{rel_path}`:\n```\n{out}\n```")
-
-            if push_remote:
-                p_ok, p_out = run_git_command(["push", "origin", "main"], REPO_DIR)
-                if p_ok:
-                    st.success(f"Pushed to GitHub (`origin/main`):\n```\n{p_out}\n```")
-                else:
-                    st.error(f"`git push` failed:\n```\n{p_out}\n```")
-
-def page_classification() -> None:
-    open_df = fetch_table_data("open_partial_journal")
-    closed_df = fetch_table_data("closed_journal")
-
+def page_four_level_classification() -> None:
     render_page_header_and_kpis(
-        open_df,
-        closed_df,
+        pd.DataFrame(),
+        pd.DataFrame(),
         "🏷️ 4-Level Classification",
-        "Manage instrument hierarchy mappings in nifty750_4level_classification",
+        "Common Macro Economic Sector, Sector, Industry, and Basic Industry mapping",
+        show_kpis=False,
     )
 
-    st.subheader("Add / Update `nifty750_4level_classification`")
+    existing_df = fetch_table_data(CLASSIFICATION_TABLE, warn_on_error=False)
+    if existing_df.empty:
+        existing_df = fetch_table_data("universe_of_750_stocks_scores", warn_on_error=False)
 
-    raw_input = st.text_area(
-        "Paste list of instrument classification blocks",
-        value=DEFAULT_CLASSIFICATION_SAMPLE,
-        height=220,
-        key="n750_classification_input",
-    )
-
-    parsed_df = parse_nifty750_classification(raw_input)
-    if parsed_df.empty:
-        st.info("Paste one or more blocks containing an `Instrument` to preview.")
-        return
-
-    st.markdown("**Parsed Preview**")
-    st.dataframe(parsed_df, use_container_width=True, hide_index=True)
-
-    if st.button("Upsert to nifty750_4level_classification", type="primary", key="btn_upsert_n750"):
-        if not supabase:
-            st.error("Supabase client is not initialized.")
-            return
-        try:
-            records = parsed_df.to_dict(orient="records")
-            supabase.table("nifty750_4level_classification").upsert(
-                records,
-                on_conflict="Instrument",
-            ).execute()
-            st.cache_data.clear()
-            st.success(
-                f"Upserted {len(records)} row(s) into `nifty750_4level_classification` and refreshed cache."
+    if not existing_df.empty:
+        cls_cols = [
+            c
+            for c in [
+                "Instrument",
+                "Symbol",
+                "Macro Economic Sector",
+                "Sector",
+                "Industry",
+                "Basic Industry",
+            ]
+            if c in existing_df.columns
+        ]
+        if cls_cols:
+            q = (
+                st.text_input(
+                    "Filter Classified Stocks",
+                    placeholder="Search symbol or sector...",
+                    label_visibility="collapsed",
+                    key="common_cls_search",
+                )
+                .strip()
+                .upper()
             )
-        except Exception as err:
-            st.error(f"Failed to upsert into Supabase: {err}")
+            view_cls = existing_df[cls_cols].copy()
+            if q:
+                mask = pd.Series(False, index=view_cls.index)
+                for c in view_cls.columns:
+                    mask = mask | view_cls[c].astype(str).str.upper().str.contains(q, na=False)
+                view_cls = view_cls[mask]
+            st.subheader("Existing Classifications")
+            st.dataframe(view_cls, use_container_width=True, hide_index=True, height=360)
+
+    st.markdown("---")
+    st.subheader("Parse & Upsert Classification Blocks")
+    raw_input = st.text_area(
+        "Paste Classification JSON / List",
+        value=DEFAULT_CLASSIFICATION_SAMPLE,
+        height=150,
+        key="common_cls_raw",
+    )
+
+    if st.button("Parse Classification", key="common_cls_parse"):
+        try:
+            parsed_rows = _parse_classification_items(raw_input)
+            if not parsed_rows:
+                st.session_state.pop("parsed_classification_rows", None)
+                st.warning("No valid classification items found.")
+            else:
+                st.session_state["parsed_classification_rows"] = parsed_rows
+        except Exception as exc:
+            st.session_state.pop("parsed_classification_rows", None)
+            st.error(f"Failed to parse classification input: {exc}")
+
+    parsed_rows = st.session_state.get("parsed_classification_rows")
+    if parsed_rows:
+        st.dataframe(pd.DataFrame(parsed_rows), use_container_width=True, hide_index=True)
+        if supabase and st.button(f"Upsert to `{CLASSIFICATION_TABLE}`", key="common_cls_upsert"):
+            supabase.table(CLASSIFICATION_TABLE).upsert(parsed_rows, on_conflict="Instrument").execute()
+            st.session_state.pop("parsed_classification_rows", None)
+            st.cache_data.clear()
+            st.success(f"Upserted {len(parsed_rows)} rows into `{CLASSIFICATION_TABLE}`.")
 
 
 # ==========================================
-# 5. MULTI-PAGE NAVIGATION ENTRYPOINT
+# 6. SIDEBAR NAVIGATION & ROUTER
 # ==========================================
+def main() -> None:
+    with st.sidebar:
+        st.markdown("### Stock Universe Group")
+        selected_group = st.radio(
+            "Select Stock Universe Group",
+            list(UNIVERSE_GROUPS.keys()),
+            label_visibility="collapsed",
+            key="active_universe_group",
+        )
+        group_cfg = UNIVERSE_GROUPS[selected_group]
 
-pg_open = st.Page(page_open_positions, title="Open Positions", icon="📂", default=True)
-pg_closed = st.Page(page_closed_history, title="Closed Trade History", icon="📜")
-pg_universe = st.Page(page_universe, title="750 Stock Universe", icon="🔍")
-pg_momentum = st.Page(page_sector_momentum, title="Sector Momentum", icon="🚀")
-pg_pipelines = st.Page(page_pipeline_runs, title="Pipeline Runs", icon="⚙️")
-pg_tradebook = st.Page(page_tradebook_upload, title="Tradebook Upload", icon="📁")
-pg_classification = st.Page(page_classification, title="4-Level Classification", icon="🏷️")
+        group_pages = [
+            "📂 Open Positions",
+            "📜 Closed Trade History",
+            group_cfg["universe_label"],
+            "🚀 Sector Momentum",
+        ]
 
-nav = st.navigation(
-    {
-        "Portfolio & Analytics": [pg_open, pg_closed, pg_universe, pg_momentum],
-        "Operations & Data": [pg_pipelines, pg_tradebook, pg_classification],
-    }
-)
+        st.markdown("---")
+        st.markdown(f"### {selected_group} Pages")
+        selected_page = st.radio(
+            "Group Pages",
+            group_pages,
+            label_visibility="collapsed",
+            key=f"nav_group_{group_cfg['key_prefix']}",
+        )
 
-render_sidebar_controls()
-nav.run()
+        st.markdown("---")
+        st.markdown("### Common Pages")
+        selected_common = st.radio(
+            "Common Pages",
+            ["(None)", *COMMON_PAGES],
+            label_visibility="collapsed",
+            key="nav_common_page",
+        )
+
+    # Track which section was clicked last so switching between Group Pages and Common Pages works intuitively
+    if "last_nav_source" not in st.session_state:
+        st.session_state["last_nav_source"] = "group"
+    if "prev_group_page" not in st.session_state:
+        st.session_state["prev_group_page"] = selected_page
+    if "prev_common_page" not in st.session_state:
+        st.session_state["prev_common_page"] = selected_common
+
+    if selected_common != st.session_state["prev_common_page"]:
+        st.session_state["prev_common_page"] = selected_common
+        st.session_state["last_nav_source"] = "common" if selected_common != "(None)" else "group"
+    elif selected_page != st.session_state["prev_group_page"]:
+        st.session_state["prev_group_page"] = selected_page
+        st.session_state["last_nav_source"] = "group"
+
+    active_page = (
+        selected_common
+        if st.session_state["last_nav_source"] == "common" and selected_common != "(None)"
+        else selected_page
+    )
+
+    if active_page == "📂 Open Positions":
+        page_open_positions(selected_group, group_cfg)
+    elif active_page == "📜 Closed Trade History":
+        page_closed_history(selected_group, group_cfg)
+    elif active_page == group_cfg["universe_label"]:
+        page_stock_universe(selected_group, group_cfg)
+    elif active_page == "🚀 Sector Momentum":
+        page_sector_momentum(selected_group, group_cfg)
+    elif active_page == "⚙️ Pipeline Runs":
+        page_pipeline_runs()
+    elif active_page == "📁 Tradebook Upload":
+        page_tradebook_upload()
+    elif active_page == "🏷️ 4-Level Classification":
+        page_four_level_classification()
+
+
+if __name__ == "__main__":
+    main()

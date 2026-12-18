@@ -13,8 +13,14 @@ logging.basicConfig(
 
 logger = logging.getLogger("PortfolioEngine")
 
+# Universe Identifiers
+UNIVERSE_750 = "nifty_750"
+UNIVERSE_1000_EX_750 = "nifty_1000_ex_750"
+SUPPORTED_UNIVERSES = (UNIVERSE_750, UNIVERSE_1000_EX_750)
+DEFAULT_UNIVERSE = UNIVERSE_750
+
 # Debug & Testing Toggles
-DEBUG_MODE = True  # Set to False when running the full production Nifty 750 pipeline
+DEBUG_MODE = True  # Set to False when running the full production pipeline
 DEBUG_TICKERS = [
     "UJJIVANSFB.NS",
     "TFCILTD.NS",
@@ -58,57 +64,146 @@ DEBUG_TICKERS = [
 
 CURRENT_RUN_DATE = datetime.date.today().strftime("%Y-%m-%d")
 
-OUTPUT_EXCEL_FILE = os.path.join(
-    "data", f"Portfolio_Analysis_Master_{CURRENT_RUN_DATE}.xlsx"
-)
+CACHE_DIR = os.path.join("data", "cache")
 BENCHMARK_TICKER = "^CRSLDX"  # Nifty 500 Index
 RISK_FREE_RATE_ANNUAL = 0.065  # 6.5% Annual Risk-Free Rate India Baseline
 CHUNK_SIZE = 50  # Optimal chunk size to avoid yfinance timeouts
 TOTAL_CAPITAL = 150000.0
 ALLOCATION_PCT = 0.065
 
-# Mapping of standard sectors to their respective NSE Sectoral Index Symbols
-SECTOR_INDEX_MAP = {
-    # Financials (Banks, NBFCs, Insurance)
-    "FINANCIAL_SERVICES": "^CNXFIN",
-    "FINANCIAL": "^CNXFIN",
+NIFTY_1000_LOCAL_CSV = os.path.join("data", "ind_nifty1000EqualWeight_list.csv")
+NIFTY_1000_URLS = [
+    "https://www.niftyindices.com/IndexConstituent/ind_nifty1000EqualWeight_list.csv",
+]
 
-    # Technology (IT Services, Software)
-    "TECHNOLOGY": "^CNXIT",
-
-    # Energy (Oil & Gas, Coal, Petroleum)
-    "ENERGY": "^CNXENERGY",
-
-    # Utilities (Power Generation, Transmission, Gas Distribution)
-    "UTILITIES": "^CNXENERGY",  # Best fit as Nifty Energy contains major power utilities (NTPC, PowerGrid)
-
-    # Consumer Cyclical (Auto, Auto Ancillaries, Retail)
-    "CONSUMER_CYCLICAL": "^CNXAUTO",
-    "AUTO": "^CNXAUTO",
-
-    # Consumer Defensive (FMCG, Food, Personal Care)
-    "CONSUMER_DEFENSIVE": "^CNXFMCG",
-    "FMCG": "^CNXFMCG",
-
-    # Healthcare (Pharma, Hospitals, Diagnostics)
-    "HEALTHCARE": "^CNXPHARMA",
-
-    # Industrials (Capital Goods, Engineering, Construction, Logistics)
-    "INDUSTRIALS": "^CNXINFRA",  # Nifty Infrastructure is the closest liquid proxy for industrial growth
-
-    # Basic Materials (Metals, Mining, Chemicals, Cement)
-    "BASIC_MATERIALS": "^CNXMETAL",  # Nifty Metal is the closest liquid proxy
-
-    # Real Estate (Realty, Developers)
-    "REAL_ESTATE": "^CNXREALTY",
-
-    # Communication Services (Telecom, Media, Entertainment)
-    "COMMUNICATION_SERVICES": "^CNXIT",  # Often grouped with Tech, or falls back to Nifty 500 if preferred
-   
-    # Fallback for Conglomerates, Miscellaneous, or Unclassified stocks
-    "MISCELLANEOUS": "^CRSLDX",
-    "CONGLOMERATES": "^CRSLDX"
+UNIVERSES = {
+    UNIVERSE_750: {
+        "label": "Nifty 750",
+        "scores_table": "universe_of_750_stocks_scores",
+        "excel_prefix": "Portfolio_Analysis_Master",
+        "chunk_size": CHUNK_SIZE,
+    },
+    UNIVERSE_1000_EX_750: {
+        "label": "Nifty 1000 minus Nifty 750",
+        "scores_table": "universe_1000_ex_750_scores",
+        "excel_prefix": "Portfolio_Analysis_Nifty1000_Ex750",
+        "chunk_size": CHUNK_SIZE,
+        "nifty_1000_csv": NIFTY_1000_LOCAL_CSV,
+        "nifty_1000_urls": NIFTY_1000_URLS,
+    },
 }
+
+def normalize_universe(universe: str | None) -> str:
+    """Returns a valid universe key, defaulting to DEFAULT_UNIVERSE."""
+    if universe in UNIVERSES:
+        return universe
+    return DEFAULT_UNIVERSE
+
+
+def get_universe_config(universe: str | None = None) -> dict:
+    """Returns the configuration dictionary for the requested universe."""
+    return UNIVERSES[normalize_universe(universe)]
+
+
+def get_output_excel_file(universe: str | None = None, run_date: str | None = None) -> str:
+    """Returns the dated Excel output path for a given universe."""
+    cfg = get_universe_config(universe)
+    date_str = run_date or CURRENT_RUN_DATE
+    return os.path.join("data", f"{cfg['excel_prefix']}_{date_str}.xlsx")
+
+
+def get_cache_paths(universe: str | None = None) -> dict[str, str]:
+    """Returns universe-scoped checkpoint paths under data/cache."""
+    key = normalize_universe(universe)
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    return {
+        "metadata": os.path.join(CACHE_DIR, f"{key}_checkpoint_metadata.pkl"),
+        "returns": os.path.join(CACHE_DIR, f"{key}_checkpoint_returns.pkl"),
+        "scored_results": os.path.join(CACHE_DIR, f"{key}_checkpoint_scored_results.csv"),
+        "universe": os.path.join(CACHE_DIR, f"{key}_checkpoint_universe.pkl"),
+    }
+
+
+# Backwards-compatible default path for existing callers
+OUTPUT_EXCEL_FILE = get_output_excel_file(DEFAULT_UNIVERSE, CURRENT_RUN_DATE)
+
+import re
+from typing import Iterable
+
+DEFAULT_SECTOR_INDEX = "^NSEI"
+
+# Canonical normalized sector key -> yfinance ticker
+_RAW_SECTOR_INDEX_MAP: dict[str, str] = {
+    # Financials
+    "financial services": "^CNXFIN",
+    "financial": "^CNXFIN",
+    "financial_services": "^CNXFIN",
+    # Technology
+    "information technology": "^CNXIT",
+    "technology": "^CNXIT",
+    # Energy & Utilities
+    "oil gas & consumable fuels": "^CNXENERGY",
+    "energy": "^CNXENERGY",
+    "power": "^CNXENERGY",
+    "utilities": "^CNXENERGY",
+    # Auto & Consumer Cyclical
+    "automobile and auto components": "^CNXAUTO",
+    "consumer_cyclical": "^CNXAUTO",
+    "auto": "^CNXAUTO",
+    # FMCG & Consumer Defensive
+    "fast moving consumer goods": "^CNXFMCG",
+    "consumer_defensive": "^CNXFMCG",
+    "fmcg": "^CNXFMCG",
+    # Healthcare
+    "healthcare": "^CNXPHARMA",
+    # Industrials, Capital Goods, Construction & Materials
+    "capital goods": "^CNXINFRA",
+    "construction": "^CNXINFRA",
+    "construction materials": "^CNXINFRA",
+    "industrials": "^CNXINFRA",
+    "metals & mining": "^CNXMETAL",
+    "chemicals": "^CNXMETAL",
+    "basic_materials": "^CNXMETAL",
+    # Realty
+    "realty": "^CNXREALTY",
+    "real_estate": "^CNXREALTY",
+    # Media & Telecom (fallback/proxy if ^CNXMEDIA / ^CNXIT is preferred)
+    "media entertainment & publication": "^NSEI",
+    "telecommunication": "^NSEI",
+    "communication_services": "^CNXIT",
+    # Broader / less-specific NSE hierarchy labels -> proxy/benchmark
+    "consumer durables": "^CNXFMCG",
+    "consumer services": "^NSEI",
+    "services": "^NSEI",
+    "textiles": "^NSEI",
+    "forest materials": "^CNXMETAL",
+    "diversified": "^NSEI",
+    "miscellaneous": "^NSEI",
+    "conglomerates": "^NSEI",
+}
+
+
+def _normalize_sector(name: str | None) -> str:
+    if not name:
+        return ""
+    s = str(name).strip().lower().replace(",", " ")
+    s = re.sub(r"\s+", " ", s)
+    return s
+
+
+SECTOR_INDEX_MAP: dict[str, str] = {
+    _normalize_sector(k): v for k, v in _RAW_SECTOR_INDEX_MAP.items()
+}
+
+
+def get_yfinance_sector_index(
+    sector: str | None,
+    fallback: str = DEFAULT_SECTOR_INDEX,
+) -> str:
+    """Returns the yfinance index ticker for a given Sector string."""
+    key = _normalize_sector(sector)
+    return SECTOR_INDEX_MAP.get(key, fallback)
+
 
 UNIVERSE_750_COLUMNS = [
     "Instrument",

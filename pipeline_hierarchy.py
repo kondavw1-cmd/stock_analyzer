@@ -36,37 +36,55 @@ def normalize_hierarchy_label(value: Any, fallback: str) -> str:
     return cleaned.upper().replace(" ", "_")
 
 
-def fetch_classification_map(supabase_client: Any) -> dict[str, dict[str, str]]:
-    """Loads nifty750_4level_classification from Supabase keyed by normalized Instrument."""
+def _load_table_rows(supabase_client: Any, table_name: str) -> list[dict[str, Any]]:
     all_rows: list[dict[str, Any]] = []
     batch_size = 1000
     offset = 0
 
     while True:
         response = (
-            supabase_client.table("nifty750_4level_classification")
+            supabase_client.table(table_name)
             .select("Instrument, Macro Economic Sector, Sector, Industry, Basic Industry")
             .range(offset, offset + batch_size - 1)
             .execute()
-        )        
-
+        )
         rows = response.data or []
         all_rows.extend(rows)
         if len(rows) < batch_size:
             break
         offset += batch_size
 
+    return all_rows
+
+
+def fetch_classification_map(
+    supabase_client: Any,
+    table_names: list[str] | tuple[str, ...] = (
+        "nifty_4level_classification",
+    ),
+) -> dict[str, dict[str, str]]:
+    """Loads 4-level hierarchy mappings from Supabase keyed by normalized Instrument.
+    Later tables in `table_names` override earlier ones if a symbol appears in both.
+    """
     classification_map: dict[str, dict[str, str]] = {}
-    for row in all_rows:
-        sym = normalize_instrument(row.get("Instrument"))
-        if not sym:
+
+    for table_name in table_names:
+        try:
+            rows = _load_table_rows(supabase_client, table_name)
+        except Exception:
+            # Skip optional secondary table if it hasn't been created yet
             continue
-        classification_map[sym] = {
-            "Macro Economic Sector": (row.get("Macro Economic Sector") or "").strip(),
-            "Sector": (row.get("Sector") or "").strip(),
-            "Industry": (row.get("Industry") or "").strip(),
-            "Basic Industry": (row.get("Basic Industry") or "").strip(),
-        }
+
+        for row in rows:
+            sym = normalize_instrument(row.get("Instrument"))
+            if not sym:
+                continue
+            classification_map[sym] = {
+                "Macro Economic Sector": (row.get("Macro Economic Sector") or "").strip(),
+                "Sector": (row.get("Sector") or "").strip(),
+                "Industry": (row.get("Industry") or "").strip(),
+                "Basic Industry": (row.get("Basic Industry") or "").strip(),
+            }
 
     return classification_map
 

@@ -1,6 +1,10 @@
 import argparse
 
-from config.settings import CURRENT_RUN_DATE
+from config.settings import (
+    CURRENT_RUN_DATE,
+    DEFAULT_UNIVERSE,
+    SUPPORTED_UNIVERSES,
+)
 
 
 def parse_arguments():
@@ -19,7 +23,17 @@ def parse_arguments():
         type=str,
         choices=["debug", "full"],
         default="debug",
-        help="Execution mode: 'debug' uses a minimal 10-stock list, 'full' runs the Nifty 750 universe.",
+        help="Execution mode: 'debug' uses a minimal 10-stock list, 'full' runs the selected universe.",
+    )
+    parser.add_argument(
+        "--universe",
+        type=str,
+        choices=list(SUPPORTED_UNIVERSES),
+        default=DEFAULT_UNIVERSE,
+        help=(
+            "Target stock universe: 'nifty_750' (default) or "
+            "'nifty_1000_ex_750' (Nifty 1000 minus Nifty 750)."
+        ),
     )
     parser.add_argument(
         "--clear-cache",

@@ -100,6 +100,7 @@ def compute_risk_return_metrics(
                 "Industry": meta["Industry"],
                 "Board_Based": meta["Board_Based"],
                 "Index_Type": meta["Index_Type"],
+                "Market_Cap_Amount": meta["Market_Cap_Amount"],
                 "Market_Cap_Tier": meta["Market_Cap_Tier"],
                 "Upcoming_Event_Date": meta["Upcoming_Event_Date"],
                 "Upcoming_Event_Name": meta["Upcoming_Event_Name"],

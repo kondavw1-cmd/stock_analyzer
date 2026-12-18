@@ -139,7 +139,7 @@ def _format_clean_table(df: pd.DataFrame, sort_by_revision: bool = False) -> str
         if ema_col in work.columns:
             work[ema_col] = work[ema_col].map(_format_multiline_ema_cell)
 
-    rendered = tabulate(work, headers="keys", tablefmt="double_outline", showindex=False)
+    rendered = tabulate(work, headers="keys", tablefmt="simple_outline", showindex=False)
 
     col_names = list(work.columns)
     for target_name in ("LTP", "ltp", "Price", "SL", "Target"):
@@ -203,38 +203,107 @@ def send_discord_embed(title: str, dataframe: pd.DataFrame, color_int: int, sort
         logger.error("Failed to send Discord embed '%s': %s", title, e, exc_info=True)
 
 
+from collections.abc import Iterable
+import pandas as pd
+
+
+def _normalize_symbol(val: object) -> str:
+    if val is None:
+        return ""
+    s = str(val).strip().upper()
+    if s.endswith(".NS"):
+        s = s[:-3]
+    return s.strip()
+
+
+def _filter_df_by_symbols(
+    df: pd.DataFrame | None,
+    allowed_symbols: Iterable[str] | None,
+    symbol_col: str = "Instrument",
+) -> pd.DataFrame | None:
+    if df is None or allowed_symbols is None:
+        return df
+    if df.empty or symbol_col not in df.columns:
+        return df
+
+    allowed_set = {
+        _normalize_symbol(sym) for sym in allowed_symbols if _normalize_symbol(sym)
+    }
+    if not allowed_set:
+        return df.iloc[0:0].copy()
+
+    mask = df[symbol_col].map(_normalize_symbol).isin(allowed_set)
+    return df.loc[mask].copy()
+
+
 def send_filtered_table_notifications(
-    open_df: pd.DataFrame,
-    closed_df: pd.DataFrame,
-    universe_df: pd.DataFrame,
+    open_df: pd.DataFrame | None,
+    closed_df: pd.DataFrame | None,
+    universe_df: pd.DataFrame | None,
+    universe: str | None = None,
+    allowed_symbols: Iterable[str] | None = None,
 ) -> None:
-    """Sends filtered alert embeds for open/partial, closed, and universe tables."""
-    if open_df is not None and not open_df.empty and "ACTION" in open_df.columns:
-        filtered_open = open_df[open_df["ACTION"] != "+ADD"].drop_duplicates(subset=["Instrument"])
+    """Sends universe-scoped filtered alert embeds for open/partial, closed, and universe tables."""
+    if (
+        allowed_symbols is None
+        and universe_df is not None
+        and not universe_df.empty
+        and "Instrument" in universe_df.columns
+    ):
+        allowed_symbols = universe_df["Instrument"].dropna().astype(str).tolist()
+
+    open_scoped = _filter_df_by_symbols(open_df, allowed_symbols)
+    closed_scoped = _filter_df_by_symbols(closed_df, allowed_symbols)
+    universe_scoped = _filter_df_by_symbols(universe_df, allowed_symbols)
+
+    universe_suffix = f" [{universe}]" if universe else ""
+
+    if open_scoped is not None and not open_scoped.empty and "ACTION" in open_scoped.columns:
+        filtered_open = open_scoped[open_scoped["ACTION"] != "+ADD"].drop_duplicates(
+            subset=["Instrument"]
+        )
         if not filtered_open.empty:
-            cols = [c for c in ["Instrument", "REVISION SCORE", "ACTION"] if c in filtered_open.columns]
+            cols = [
+                c
+                for c in ["Instrument", "REVISION SCORE", "ACTION"]
+                if c in filtered_open.columns
+            ]
             send_discord_embed(
-                "⚠️ Open / Partial Journal (Action != +ADD)",
+                f"⚠️ Open / Partial Journal (Action != +ADD){universe_suffix}",
                 filtered_open[cols].copy(),
                 color_int=16753920,
                 sort_by_revision=True,
             )
 
-    if closed_df is not None and not closed_df.empty and "ACTION" in closed_df.columns:
-        filtered_closed = closed_df[closed_df["ACTION"] == "+ADD"].drop_duplicates(subset=["Instrument"])
+    if (
+        closed_scoped is not None
+        and not closed_scoped.empty
+        and "ACTION" in closed_scoped.columns
+    ):
+        filtered_closed = closed_scoped[closed_scoped["ACTION"] == "+ADD"].drop_duplicates(
+            subset=["Instrument"]
+        )
         if not filtered_closed.empty:
-            cols = [c for c in ["Instrument", "REVISION SCORE", "ACTION"] if c in filtered_closed.columns]
+            cols = [
+                c
+                for c in ["Instrument", "REVISION SCORE", "ACTION"]
+                if c in filtered_closed.columns
+            ]
             send_discord_embed(
-                "🟢 Closed Journal (Action == +ADD)",
+                f"🟢 Closed Journal (Action == +ADD){universe_suffix}",
                 filtered_closed[cols].copy(),
                 color_int=3066993,
                 sort_by_revision=True,
             )
 
-    if universe_df is not None and not universe_df.empty and "ACTION" in universe_df.columns:
-        filtered_universe = universe_df[universe_df["ACTION"] == "+ADD"].drop_duplicates(
-            subset=["Instrument"]
-        )
+    if (
+        universe_scoped is not None
+        and not universe_scoped.empty
+        and "ACTION" in universe_scoped.columns
+    ):
+        filtered_universe = universe_scoped[
+            universe_scoped["ACTION"] == "+ADD"
+        ].drop_duplicates(subset=["Instrument"])
         if not filtered_universe.empty:
             cols = [
                 c
@@ -242,12 +311,11 @@ def send_filtered_table_notifications(
                 if c in filtered_universe.columns
             ]
             send_discord_embed(
-                "🚀 Universe Stock Alerts (Action == +ADD)",
+                f"🚀 Universe Stock Alerts (Action == +ADD){universe_suffix}",
                 filtered_universe[cols].copy(),
                 color_int=2067276,
                 sort_by_revision=True,
             )
-
 
 def send_discord_alert(
     title: str,
