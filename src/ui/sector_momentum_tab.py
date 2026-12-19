@@ -6,6 +6,7 @@ from typing import Any
 import pandas as pd
 import streamlit as st
 
+from src.ui.auth import get_current_role, has_permission
 from src.utils.momentum import (
     TIER_COLUMN_MAP,
     _normalize_group_label,
@@ -40,6 +41,7 @@ CONSTITUENT_STOCK_COLS = [
     "Review_Score",
     "Nifty_Alpha",
 ]
+
 
 def _render_stored_status(status_key: str) -> None:
     if status_key in st.session_state:
@@ -84,6 +86,9 @@ def _save_constituent_remarks(
     edited_df: pd.DataFrame,
 ) -> tuple[int, dict[str, str | None]]:
     """Persists changed REMARKS values back to Supabase keyed by Instrument."""
+    if not has_permission("edit_remarks"):
+        raise PermissionError("Your current role does not have permission to edit REMARKS.")
+
     if supabase is None or not table_name or "REMARKS" not in edited_df.columns:
         return 0, {}
 
@@ -412,6 +417,15 @@ def render_sector_momentum_tab(
     kp = f"sm_{uni_key}"
     remarks_status_key = f"{kp}_remarks_status"
 
+    if "can_edit_remarks" in kwargs:
+        can_edit_remarks = bool(kwargs["can_edit_remarks"]) and has_permission("edit_remarks")
+    elif "allow_edit_remarks" in kwargs:
+        can_edit_remarks = bool(kwargs["allow_edit_remarks"]) and has_permission("edit_remarks")
+    elif "read_only" in kwargs:
+        can_edit_remarks = (not bool(kwargs["read_only"])) and has_permission("edit_remarks")
+    else:
+        can_edit_remarks = has_permission("edit_remarks")
+
     st.header(f"Sector Momentum — {uni_label}")
     _render_stored_status(remarks_status_key)
 
@@ -639,10 +653,19 @@ def render_sector_momentum_tab(
                 view_df["group_composite_score"], errors="coerce"
             ).apply(lambda v: f"{v:.2f}" if pd.notna(v) else "-")
 
+        styled_view_df = view_df.style.apply(style_constituent_row, axis=1)
+
+        if not can_edit_remarks:
+            st.caption(f"Read-only view for role `{get_current_role()}`.")
+            st.dataframe(
+                styled_view_df,
+                hide_index=True,
+                use_container_width=True,
+            )
+            return
+
         readonly_cols = [c for c in view_df.columns if c != "REMARKS"]
         editor_key = f"{kp}_remarks_editor_{selected_tier}_{drill_group}_{int(only_traded)}"
-
-        styled_view_df = view_df.style.apply(style_constituent_row, axis=1)
 
         edited_view_df = st.data_editor(
             styled_view_df,

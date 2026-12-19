@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Dict
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
 REPO_DIR = PROJECT_ROOT
 TRADEBOOK_DIR = REPO_DIR / "data"
 TRADEBOOK_FILENAME = "tradebook-DIZ015-EQ.csv"

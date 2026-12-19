@@ -5,8 +5,9 @@ from typing import Any
 import pandas as pd
 import streamlit as st
 
-from src.utils.supabase_repo import fetch_table_data, load_supabase, load_universe_df
-from src.ui.portfolio_views import render_page_header_and_kpis
+from src.ui.auth import get_current_role, has_permission
+from src.ui.components import render_page_header_and_kpis, render_stored_status
+from src.utils.supabase_repo import fetch_table_data, get_session_supabase, load_universe_df
 
 
 def normalize_remark_cell(val: Any) -> str | None:
@@ -48,7 +49,10 @@ def persist_universe_remarks(
     edited_df: pd.DataFrame,
     sym_col: str | None,
 ) -> tuple[int, dict[str, str | None]]:
-    db = load_supabase()
+    if not has_permission("edit_remarks"):
+        raise PermissionError("Your current role does not have permission to edit REMARKS.")
+
+    db = get_session_supabase()
     if db is None or not target_table or "REMARKS" not in edited_df.columns:
         return 0, {}
 
@@ -115,6 +119,7 @@ def page_stock_universe(group_name: str, group_cfg: dict) -> None:
     status_key = f"{prefix}_univ_remarks_status"
     universe_df = load_universe_df(group_cfg)
     target_table = resolve_universe_remarks_table(group_name, group_cfg)
+    can_edit_remarks = has_permission("edit_remarks")
 
     render_page_header_and_kpis(
         pd.DataFrame(),
@@ -124,14 +129,7 @@ def page_stock_universe(group_name: str, group_cfg: dict) -> None:
         show_kpis=False,
     )
 
-    if status_key in st.session_state:
-        level, msg = st.session_state.pop(status_key)
-        if level == "success":
-            st.success(msg)
-        elif level == "info":
-            st.info(msg)
-        else:
-            st.error(msg)
+    render_stored_status(status_key)
 
     if universe_df.empty:
         st.info(
@@ -191,9 +189,20 @@ def page_stock_universe(group_name: str, group_cfg: dict) -> None:
         editable_df["REMARKS"] = None
     editable_df["REMARKS"] = editable_df["REMARKS"].map(normalize_remark_cell)
 
-    readonly_cols = [c for c in editable_df.columns if c != "REMARKS"]
     row_height = 36
     table_height = min(max((len(editable_df) + 1) * row_height + 12, 240), 780)
+
+    if not can_edit_remarks:
+        st.caption(f"Read-only view for role `{get_current_role()}`.")
+        st.dataframe(
+            editable_df,
+            use_container_width=True,
+            hide_index=True,
+            height=table_height,
+        )
+        return
+
+    readonly_cols = [c for c in editable_df.columns if c != "REMARKS"]
     editor_key = f"{prefix}_univ_remarks_editor_{sel_act}_{sel_sec}_{q}"
 
     edited_df = st.data_editor(

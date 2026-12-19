@@ -1,23 +1,62 @@
 from __future__ import annotations
 
-from typing import Any, Dict, Optional, Set
+from typing import Dict, Optional, Set
 
 import pandas as pd
 import requests
 import streamlit as st
 
-from src.config.universes import UNIVERSE_GROUPS
+from config.universes import UNIVERSE_GROUPS
 from src.utils.supabase_client import get_supabase_client
 
 
 @st.cache_resource
 def load_supabase():
+    """Base Supabase client for initial sign-in calls."""
     return get_supabase_client()
 
 
+def get_session_supabase():
+    """
+    Returns a Supabase client bound to the current user's JWT session so
+    PostgREST/RLS policies see auth.uid(). Falls back to the base client
+    only if no session tokens are present.
+    """
+    access_token = st.session_state.get("auth_access_token")
+    refresh_token = st.session_state.get("auth_refresh_token")
+
+    if not access_token or not refresh_token:
+        return load_supabase()
+
+    client = st.session_state.get("_authed_supabase_client")
+    if client is None:
+        client = get_supabase_client()
+        st.session_state["_authed_supabase_client"] = client
+
+    if client is not None:
+        try:
+            client.auth.set_session(access_token, refresh_token)
+        except Exception:
+            pass
+    return client
+
+
+def _cache_scope_key() -> str:
+    user = st.session_state.get("auth_user") or {}
+    profile = st.session_state.get("user_profile") or {}
+    user_id = user.get("id") if isinstance(user, dict) else getattr(user, "id", None)
+    role = profile.get("role", "anon") if isinstance(profile, dict) else "anon"
+    return f"{user_id or 'anon'}:{role}"
+
+
 @st.cache_data(ttl=600)
-def fetch_table_data(table_name: str, warn_on_error: bool = True) -> pd.DataFrame:
-    supabase = load_supabase()
+def _fetch_table_data_cached(
+    scope_key: str,
+    table_name: str,
+    warn_on_error: bool = True,
+) -> pd.DataFrame:
+    _ = scope_key  # Partitions cache entries by user ID and role
+    supabase = get_session_supabase()
     if not supabase or not table_name:
         return pd.DataFrame()
     try:
@@ -28,6 +67,10 @@ def fetch_table_data(table_name: str, warn_on_error: bool = True) -> pd.DataFram
         if warn_on_error:
             st.warning(f"Error fetching table '{table_name}': {e}")
         return pd.DataFrame()
+
+
+def fetch_table_data(table_name: str, warn_on_error: bool = True) -> pd.DataFrame:
+    return _fetch_table_data_cached(_cache_scope_key(), table_name, warn_on_error)
 
 
 def load_universe_df(group_cfg: dict) -> pd.DataFrame:
@@ -91,7 +134,6 @@ def get_universe_action_map(
     cleaned[sym_col] = cleaned[sym_col].astype(str).str.strip().str.upper()
     cleaned[act_col] = cleaned[act_col].fillna("-").astype(str).str.strip()
     cleaned = cleaned[cleaned[act_col] != ""]
-
     return dict(zip(cleaned[sym_col], cleaned[act_col]))
 
 
@@ -115,12 +157,24 @@ def attach_universe_action(
     return out
 
 
+def upsert_classifications(table_name: str, rows: list[dict[str, str]]) -> None:
+    supabase = get_session_supabase()
+    if not supabase:
+        raise RuntimeError("Supabase client is not initialized.")
+    supabase.table(table_name).upsert(rows, on_conflict="Instrument").execute()
+    st.cache_data.clear()
+
+
 def trigger_github_workflow(
     workflow_file: str,
     inputs: dict[str, str] | None = None,
     ref: str | None = None,
 ) -> tuple[bool, str]:
-    gh_cfg = st.secrets.get("github", {})
+    try:
+        gh_cfg = st.secrets.get("github", {})
+    except Exception:
+        gh_cfg = {}
+
     owner = gh_cfg.get("owner", "")
     repo = gh_cfg.get("repo", "")
     token = gh_cfg.get("token", "")
@@ -146,11 +200,3 @@ def trigger_github_workflow(
         return False, f"GitHub API error ({resp.status_code}): {resp.text}"
     except Exception as exc:
         return False, f"Request failed: {exc}"
-
-
-def upsert_classifications(table_name: str, rows: list[dict[str, str]]) -> None:
-    supabase = load_supabase()
-    if supabase is None:
-        raise RuntimeError("Supabase client is not initialized.")
-    supabase.table(table_name).upsert(rows, on_conflict="Instrument").execute()
-    st.cache_data.clear()
