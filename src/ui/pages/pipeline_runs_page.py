@@ -42,7 +42,11 @@ def _save_default_holidays(holidays: str) -> tuple[bool, str]:
             json.dumps({"holidays": cleaned}, indent=2),
             encoding="utf-8",
         )
-        return True, f"Saved default holidays to {HOLIDAYS_OVERRIDE_FILE.relative_to(REPO_DIR)}"
+        return (
+            True,
+            f"Saved default holidays to {HOLIDAYS_OVERRIDE_FILE.relative_to(REPO_DIR)} "
+            "(Note: ephemeral on Streamlit Cloud restarts).",
+        )
     except Exception as exc:
         return False, f"Failed to persist holidays override: {exc}"
 
@@ -156,6 +160,8 @@ def page_pipeline_runs() -> None:
     if preset_changed:
         st.session_state["active_pipeline_key"] = preset.key
         st.session_state["common_wf_file"] = preset.workflow_file
+        # Sync widget state BEFORE rendering widgets to avoid post-instantiation mutation errors
+        st.session_state["daily_holidays"] = st.session_state["pipeline_holidays"]
 
     col_a, col_b = st.columns([2, 1])
     with col_a:
@@ -165,7 +171,7 @@ def page_pipeline_runs() -> None:
 
     run_date: date | None = None
     alerts = "all"
-    holidays = st.session_state["default_holidays_override"]
+    holidays = st.session_state["pipeline_holidays"]
     universe = "all"
 
     with st.expander("Pipeline Run Parameters", expanded=True):
@@ -185,7 +191,7 @@ def page_pipeline_runs() -> None:
                     key="daily_alerts",
                 )
             with d2:
-                if "daily_holidays" not in st.session_state or preset_changed:
+                if "daily_holidays" not in st.session_state:
                     st.session_state["daily_holidays"] = st.session_state["pipeline_holidays"]
 
                 holidays = st.text_area(
@@ -193,12 +199,16 @@ def page_pipeline_runs() -> None:
                     height=78,
                     key="daily_holidays",
                 )
+                # Track latest value in a separate non-widget key
                 st.session_state["pipeline_holidays"] = holidays
 
             h_col1, h_col2, h_col3 = st.columns([2, 1, 1])
             with h_col1:
                 active_source = "file override" if HOLIDAYS_OVERRIDE_FILE.exists() else "built-in default"
-                st.caption(f"Active default holidays source: `{active_source}`")
+                st.caption(
+                    f"Active default holidays source: `{active_source}` "
+                    "(local file overrides reset on Streamlit Cloud redeploys)"
+                )
             with h_col2:
                 st.button(
                     "Save Default Holidays",
@@ -242,10 +252,17 @@ def page_pipeline_runs() -> None:
     )
     computed_json = json.dumps(computed_inputs, indent=2)
 
-    fingerprint = f"{preset.key}|{computed_json}"
-    if st.session_state.get("last_inputs_fingerprint") != fingerprint:
-        st.session_state["last_inputs_fingerprint"] = fingerprint
+    # Seed JSON box only on first load or preset change so manual JSON edits aren't overwritten
+    if "common_wf_inputs" not in st.session_state or preset_changed:
         st.session_state["common_wf_inputs"] = computed_json
+
+    j_col1, j_col2 = st.columns([3, 1])
+    with j_col1:
+        st.caption(f"Target workflow: `.github/workflows/{workflow_file.strip()}` on ref `{branch_ref.strip()}`")
+    with j_col2:
+        if st.button("Sync JSON from Parameters", key="sync_wf_inputs_json"):
+            st.session_state["common_wf_inputs"] = computed_json
+            st.rerun()
 
     inputs_raw = st.text_area(
         "Workflow Inputs (JSON — overrides active parameters)",
