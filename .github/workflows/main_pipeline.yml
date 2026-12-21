@@ -40,6 +40,6 @@ jobs:
           if [ -n "${{ inputs.run_date }}" ]; then
             uv run main.py --mode full --run-date "${{ inputs.run_date }}"
           else
-            uv run main.py --mode full
+            uv run main.py --mode full --universe all
           fi
           

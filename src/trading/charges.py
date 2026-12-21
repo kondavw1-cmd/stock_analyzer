@@ -1,83 +1,136 @@
-from typing import Dict, Union
+from __future__ import annotations
+
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from typing import TypedDict
+
+ZERO = Decimal("0")
+CENT = Decimal("0.01")
+MILLI = Decimal("0.001")
+
+INTRADAY_BROKERAGE_CAP = Decimal("20.0")
+INTRADAY_BROKERAGE_RATE = Decimal("0.0003")
+
+DELIVERY_STT_RATE = Decimal("0.001")
+INTRADAY_STT_SELL_RATE = Decimal("0.00025")
+
+NSE_TXN_RATE = Decimal("0.0000297")
+BSE_TXN_RATE = Decimal("0.0000375")
+SEBI_RATE = Decimal("0.000001")
+
+DELIVERY_STAMP_RATE = Decimal("0.00015")
+INTRADAY_STAMP_RATE = Decimal("0.00003")
+
+GST_RATE = Decimal("0.18")
+DELIVERY_DP_CHARGE = Decimal("15.34")
+
+
+class ChargeBreakdown(TypedDict):
+    brokerage: float
+    stt: float
+    exchange_charges: float
+    sebi_charges: float
+    stamp_duty: float
+    gst: float
+    dp_charges: float
+
+
+class ZerodhaChargesResult(TypedDict):
+    total_charges: float
+    gross_pnl: float
+    net_pnl: float
+    breakeven_per_share: float
+    breakdown: ChargeBreakdown
+
+
+def _to_decimal(value: float | int | Decimal, field_name: str) -> Decimal:
+    try:
+        dec = value if isinstance(value, Decimal) else Decimal(str(value))
+    except (InvalidOperation, ValueError) as exc:
+        raise ValueError(f"Invalid numeric value for {field_name}: {value!r}") from exc
+    if not dec.is_finite():
+        raise ValueError(f"Non-finite numeric value for {field_name}: {value!r}")
+    return dec
+
+
+def _q(val: Decimal, quantum: Decimal = MILLI) -> Decimal:
+    return val.quantize(quantum, rounding=ROUND_HALF_UP)
 
 
 def calculate_zerodha_charges(
     buy_price: float,
     sell_price: float,
     qty: float,
-    segment: str = 'intraday',
-    exchange: str = 'NSE'
-) -> Dict[str, Union[float, Dict[str, float]]]:
-    """
-    Calculates exact Zerodha charges, taxes, and net P&L for Equity Delivery and Intraday trades.
-    """
-    buy_val = buy_price * qty
-    sell_val = sell_price * qty
+    segment: str = "intraday",
+    exchange: str = "NSE",
+) -> ZerodhaChargesResult:
+    """Calculates Zerodha statutory charges, taxes, breakeven, and net P&L using Decimal."""
+    buy_px = _to_decimal(buy_price, "buy_price")
+    sell_px = _to_decimal(sell_price, "sell_price")
+    quantity = _to_decimal(qty, "qty")
+
+    if quantity < ZERO:
+        raise ValueError("qty must be non-negative.")
+
+    seg = str(segment).strip().lower()
+    exch = str(exchange).strip().upper()
+
+    buy_val = buy_px * quantity
+    sell_val = sell_px * quantity
     turnover = buy_val + sell_val
     gross_pnl = sell_val - buy_val
 
-    segment = segment.lower()
-    exchange = exchange.upper()
-
-    # 1. Brokerage Calculation
-    if segment == 'delivery':
-        buy_brokerage = 0.0
-        sell_brokerage = 0.0
-    elif segment == 'intraday':
-        buy_brokerage = min(20.0, buy_val * 0.0003)
-        sell_brokerage = min(20.0, sell_val * 0.0003)
+    if seg == "delivery":
+        buy_brokerage = ZERO
+        sell_brokerage = ZERO
+        stt = (buy_val * DELIVERY_STT_RATE) + (sell_val * DELIVERY_STT_RATE)
+        stamp_rate = DELIVERY_STAMP_RATE
+        dp_charges = DELIVERY_DP_CHARGE if quantity > ZERO else ZERO
+    elif seg == "intraday":
+        buy_brokerage = min(INTRADAY_BROKERAGE_CAP, buy_val * INTRADAY_BROKERAGE_RATE)
+        sell_brokerage = min(INTRADAY_BROKERAGE_CAP, sell_val * INTRADAY_BROKERAGE_RATE)
+        stt = sell_val * INTRADAY_STT_SELL_RATE
+        stamp_rate = INTRADAY_STAMP_RATE
+        dp_charges = ZERO
     else:
         raise ValueError("Invalid segment. Use 'delivery' or 'intraday'.")
 
-    brokerage = round(buy_brokerage + sell_brokerage, 3)
-
-    # 2. Securities Transaction Tax (STT)
-    if segment == 'delivery':
-        stt = (buy_val * 0.001) + (sell_val * 0.001)
+    if exch == "NSE":
+        txn_rate = NSE_TXN_RATE
+    elif exch == "BSE":
+        txn_rate = BSE_TXN_RATE
     else:
-        stt = sell_val * 0.00025
+        raise ValueError("Invalid exchange. Use 'NSE' or 'BSE'.")
 
-    stt = round(stt, 3)
+    brokerage = buy_brokerage + sell_brokerage
+    exchange_charges = turnover * txn_rate
+    sebi_charges = turnover * SEBI_RATE
+    stamp_duty = buy_val * stamp_rate
+    gst = (brokerage + exchange_charges + sebi_charges) * GST_RATE
 
-    # 3. Exchange Transaction Charges
-    txn_rate = 0.0000297 if exchange == 'NSE' else 0.0000375
-    exchange_charges = round(turnover * txn_rate, 3)
-
-    # 4. SEBI Turnover Charges
-    sebi_charges = round(turnover * 0.000001, 3)
-
-    # 5. Stamp Duty (Buy side only)
-    stamp_rate = 0.00015 if segment == 'delivery' else 0.00003
-    stamp_duty = round(buy_val * stamp_rate, 3)
-
-    # 6. Goods and Services Tax (GST)
-    gst_taxable_value = brokerage + exchange_charges + sebi_charges
-    gst = round(gst_taxable_value * 0.18, 3)
-
-    # 7. DP Charges (Depository Participant Charges - Sell side delivery only)
-    dp_charges = 15.34 if segment == 'delivery' else 0.0
-
-    # Total Charges Calculation
-    total_charges = round(
-        brokerage + stt + exchange_charges + sebi_charges + stamp_duty + gst + dp_charges,
-        3
+    total_charges = (
+        brokerage
+        + stt
+        + exchange_charges
+        + sebi_charges
+        + stamp_duty
+        + gst
+        + dp_charges
     )
-
-    net_pnl = round(gross_pnl - total_charges, 3)
-    breakeven = round(total_charges / qty, 3) if qty > 0 else 0.0
+    net_pnl = gross_pnl - total_charges
+    breakeven = (total_charges / quantity) if quantity > ZERO else ZERO
 
     return {
-        "total_charges": total_charges,
-        "gross_pnl": round(gross_pnl, 3),
-        "net_pnl": net_pnl,
-        "breakeven_per_share": breakeven,
+        "total_charges": float(_q(total_charges)),
+        "gross_pnl": float(_q(gross_pnl)),
+        "net_pnl": float(_q(net_pnl)),
+        "breakeven_per_share": float(_q(breakeven)),
         "breakdown": {
-            "brokerage": brokerage,
-            "stt": stt,
-            "exchange_charges": exchange_charges,
-            "sebi_charges": sebi_charges,
-            "stamp_duty": stamp_duty,
-            "gst": gst,
-            "dp_charges": dp_charges
-        }
+            "brokerage": float(_q(brokerage)),
+            "stt": float(_q(stt)),
+            "exchange_charges": float(_q(exchange_charges)),
+            "sebi_charges": float(_q(sebi_charges)),
+            "stamp_duty": float(_q(stamp_duty)),
+            "gst": float(_q(gst)),
+            "dp_charges": float(_q(dp_charges, CENT)),
+        },
     }

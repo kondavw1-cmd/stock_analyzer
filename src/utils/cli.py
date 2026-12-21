@@ -1,4 +1,7 @@
+from __future__ import annotations
+
 import argparse
+from datetime import datetime
 
 from config.settings import (
     CURRENT_RUN_DATE,
@@ -7,17 +10,30 @@ from config.settings import (
 )
 
 
-def parse_arguments():
+def _valid_run_date(value: str) -> str:
+    try:
+        datetime.strptime(value.strip(), "%Y-%m-%d")
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"Invalid --run-date '{value}'; expected YYYY-MM-DD.") from exc
+    return value.strip()
+
+
+def _valid_leader_score(value: str) -> float:
+    score = float(value)
+    if not (0.0 <= score <= 100.0):
+        raise argparse.ArgumentTypeError("--min-leader-score must be between 0.0 and 100.0.")
+    return score
+
+
+def parse_arguments() -> argparse.Namespace:
     """Parses command-line arguments for pipeline control."""
     parser = argparse.ArgumentParser(description="Stock Analysis & Portfolio Engine")
 
     parser.add_argument(
         "--skip-upload",
         action="store_true",
-        help="Skip upload reports to supabase storage during execution",
+        help="Skip uploading reports to Supabase Storage during execution.",
     )
-
-    print("[INFO] PortfolioEngine: Starting pipeline execution...")
     parser.add_argument(
         "--mode",
         type=str,
@@ -27,13 +43,14 @@ def parse_arguments():
     )
     parser.add_argument(
         "--universe",
-        type=str,
-        choices=list(SUPPORTED_UNIVERSES),
-        default=DEFAULT_UNIVERSE,
-        help=(
-            "Target stock universe: 'nifty_750' (default) or "
-            "'nifty_1000_ex_750' (Nifty 1000 minus Nifty 750)."
-        ),
+        default="all",
+        choices=["all", "both", "nifty_750", "nifty_1000_ex_750"],
+        help="Universe to run: 'all'/'both' (sequentially), 'nifty_750', or 'nifty_1000_ex_750'.",
+    )
+    parser.add_argument(
+        "--continue-on-error",
+        action="store_true",
+        help="When running multiple universes sequentially, log failures and continue to the next universe.",
     )
     parser.add_argument(
         "--clear-cache",
@@ -43,7 +60,7 @@ def parse_arguments():
     parser.add_argument(
         "--skip-db",
         action="store_true",
-        help="Skip syncing computed dataframes to Supabase PostgreSQL.",
+        help="Skip syncing computed DataFrames to Supabase PostgreSQL.",
     )
     parser.add_argument(
         "--skip-notifications",
@@ -52,7 +69,7 @@ def parse_arguments():
     )
     parser.add_argument(
         "--run-date",
-        type=str,
+        type=_valid_run_date,
         default=CURRENT_RUN_DATE,
         help="Run date (YYYY-MM-DD); anchors momentum snapshots to that week's Friday.",
     )
@@ -65,9 +82,9 @@ def parse_arguments():
     )
     parser.add_argument(
         "--min-leader-score",
-        type=float,
+        type=_valid_leader_score,
         default=55.0,
-        help="Minimum leadership_score gate for LEADER status (default: 55.0).",
+        help="Minimum leadership_score gate for LEADER status (0..100, default: 55.0).",
     )
     parser.add_argument(
         "--skip-momentum",

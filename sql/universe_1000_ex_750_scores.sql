@@ -6,6 +6,7 @@ CREATE TABLE public.universe_1000_ex_750_scores (
     "Industry" TEXT,
     "Basic Industry" TEXT,
     "Broad Based Index" TEXT,
+    "Market CAP AMT" NUMERIC(16, 2),
     "Market CAP" TEXT,
     "Upcoming Event Date" TEXT,
     "Upcoming Event Name" TEXT,
