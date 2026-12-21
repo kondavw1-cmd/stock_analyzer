@@ -11,6 +11,12 @@ on:
         required: false
         default: ""
         type: string
+      universe:
+        description: "Universe to process (e.g. all, nifty1000)"
+        required: false
+        default: "all"
+        type: string
+
 jobs:
   run-pipeline:
     runs-on: ubuntu-latest
@@ -37,9 +43,9 @@ jobs:
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
         run: |
+          UNIVERSE="${{ inputs.universe || 'all' }}"
           if [ -n "${{ inputs.run_date }}" ]; then
-            uv run main.py --mode full --run-date "${{ inputs.run_date }}"
+            uv run main.py --mode full --run-date "${{ inputs.run_date }}" --universe "$UNIVERSE"
           else
-            uv run main.py --mode full --universe all
+            uv run main.py --mode full --universe "$UNIVERSE"
           fi
-          

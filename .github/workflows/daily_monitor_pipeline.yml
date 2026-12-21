@@ -4,6 +4,22 @@ on:
   schedule:
     - cron: '30 10 * * 1-5'
   workflow_dispatch:
+    inputs:
+      alerts:
+        description: "Alert mode (e.g. all)"
+        required: false
+        default: "all"
+        type: string
+      holidays:
+        description: "Comma-separated NSE holiday dates (YYYY-MM-DD)"
+        required: false
+        default: "2026-12-25,2027-01-26,2027-03-10,2027-03-22,2027-03-26,2027-04-14,2027-04-15,2027-04-19,2027-05-17,2027-06-16,2027-10-29"
+        type: string
+      run_date:
+        description: "Optional run date (YYYY-MM-DD)"
+        required: false
+        default: ""
+        type: string
 
 jobs:
   run-intraday:
@@ -30,4 +46,10 @@ jobs:
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
         run: |
-          uv run python monitor_cli.py --alerts all --schedule --holidays 2026-12-25,2027-01-26,2027-03-10,2027-03-22,2027-03-26,2027-04-14,2027-04-15,2027-04-19,2027-05-17,2027-06-16,2027-10-29
+          ALERTS="${{ inputs.alerts || 'all' }}"
+          HOLIDAYS="${{ inputs.holidays || '2026-12-25,2027-01-26,2027-03-10,2027-03-22,2027-03-26,2027-04-14,2027-04-15,2027-04-19,2027-05-17,2027-06-16,2027-10-29' }}"
+          if [ -n "${{ inputs.run_date }}" ]; then
+            uv run python monitor_cli.py --alerts "$ALERTS" --schedule --holidays "$HOLIDAYS" --run-date "${{ inputs.run_date }}"
+          else
+            uv run python monitor_cli.py --alerts "$ALERTS" --schedule --holidays "$HOLIDAYS"
+          fi
