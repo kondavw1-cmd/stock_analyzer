@@ -1,18 +1,7 @@
 from datetime import date
 import pandas as pd
 
-# Format:
-#   SYMBOL: [
-#       (ex_date_iso_str, action_type, multiplier_on_qty),
-#   ]
-# - For a 5:1 stock split (1 share -> 5 shares): multiplier_on_qty = 5.0
-# - For a 1:1 bonus issue (1 extra share per 1 held -> 2x shares): multiplier_on_qty = 2.0
-CORPORATE_ACTIONS: dict[str, list[tuple[str, str, float]]] = {
-    "KMEW": [
-        ("2026-11-06", "SPLIT_5_FOR_1", 5.0),
-    ],
-}
-
+from config.settings import CORPORATE_ACTIONS
 
 def apply_corporate_actions(
     trades_df: pd.DataFrame,

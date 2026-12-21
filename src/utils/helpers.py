@@ -1,37 +1,30 @@
-import datetime
+from __future__ import annotations
+
+import datetime as dt_mod
 import logging
+from datetime import datetime
+from typing import Any
+
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+import math
+from typing import Any
+
 import pandas as pd
 
-HIERARCHY_COLUMNS: list[str] = [
-    "Macro Economic Sector",
-    "Sector",
-    "Industry",
-    "Basic Industry",
-]
+from src.utils.common import is_missing_scalar, normalize_symbol
 
-GROUP_STOCK_RANKING_COLUMNS: list[str] = [
-    "Review_Score",
-    "Nifty_Alpha",
-    "Current_Qtr_Profit",
-]
-
-COLUMN_ALIASES: dict[str, list[str]] = {
-    "Macro Economic Sector": ["Macro Economic Sector", "macro_economic_sector", "Macro_Economic_Sector"],
-    "Sector": ["Sector", "sector"],
-    "Industry": ["Industry", "industry"],
-    "Basic Industry": ["Basic Industry", "basic_industry", "Basic_Industry"],
-    "Review_Score": ["Review_Score", "review_score"],
-    "Nifty_Alpha": ["Nifty_Alpha", "nifty_alpha"],
-    "Current_Qtr_Profit": ["Current_Qtr_Profit", "current_qtr_profit"],
-}
-
+from config.settings import (
+    GROUP_STOCK_RANKING_COLUMNS,
+    COLUMN_ALIASES,
+    HIERARCHY_COLUMNS,
+)
 
 logger = logging.getLogger(__name__)
 
 
-def parse_upcoming_event(calendar_data):
+def parse_upcoming_event(calendar_data: Any) -> tuple[str, str]:
     """Parses yfinance calendar data to find the nearest upcoming corporate event."""
-    today = datetime.date.today()
+    today = dt_mod.date.today()
     event_date = "TBD"
     event_name = "Board Meeting"
 
@@ -39,294 +32,231 @@ def parse_upcoming_event(calendar_data):
         return event_date, event_name
 
     if isinstance(calendar_data, pd.DataFrame):
-        try:
-            if not calendar_data.empty:
-                calendar_data = calendar_data.iloc[:, 0].to_dict()
-            else:
-                return event_date, event_name
-        except Exception:
+        if calendar_data.empty:
             return event_date, event_name
+        calendar_data = calendar_data.iloc[:, 0].to_dict()
 
     if not isinstance(calendar_data, dict):
         return event_date, event_name
 
     norm_cal = {str(k).lower().strip(): v for k, v in calendar_data.items()}
 
-    earnings_val = norm_cal.get("earnings date") or norm_cal.get("earnings_date")
-    if earnings_val:
-        target_date = (
-            earnings_val[0]
-            if isinstance(earnings_val, list) and len(earnings_val) > 0
-            else earnings_val
-        )
-        if hasattr(target_date, "date"):
-            target_date = target_date.date()
-        elif isinstance(target_date, str):
-            try:
-                target_date = datetime.datetime.strptime(
-                    target_date, "%Y-%m-%d"
-                ).date()
-            except ValueError:
-                target_date = None
+    for keys, label in (
+        (("earnings date", "earnings_date"), "Earnings Call"),
+        (("ex-dividend date", "ex_dividend_date"), "Dividend Ex-Date"),
+    ):
+        val = next((norm_cal.get(k) for k in keys if norm_cal.get(k)), None)
+        if not val:
+            continue
+        target = val[0] if isinstance(val, list) and val else val
+        if hasattr(target, "date"):
+            target_date = target.date()
+        elif isinstance(target, str):
+            ts = pd.to_datetime(target, errors="coerce")
+            target_date = None if pd.isna(ts) else ts.date()
+        else:
+            target_date = None
 
-        if isinstance(target_date, datetime.date) and target_date >= today:
-            return target_date.strftime("%Y-%m-%d"), "Earnings Call"
-
-    ex_div = norm_cal.get("ex-dividend date") or norm_cal.get("ex_dividend_date")
-    if ex_div:
-        if hasattr(ex_div, "date"):
-            ex_div = ex_div.date()
-        elif isinstance(ex_div, str):
-            try:
-                ex_div = datetime.datetime.strptime(ex_div, "%Y-%m-%d").date()
-            except ValueError:
-                ex_div = None
-
-        if isinstance(ex_div, datetime.date) and ex_div >= today:
-            return ex_div.strftime("%Y-%m-%d"), "Dividend Ex-Date"
+        if isinstance(target_date, dt_mod.date) and target_date >= today:
+            return target_date.strftime("%Y-%m-%d"), label
 
     return event_date, event_name
 
 
-def get_market_cap_tier_inr(market_cap):
+CRORE_DIVISOR = Decimal("10000000")  # 1e7 INR
+
+def market_cap_inr_to_crores(
+    mcap_raw: Any,
+    *,
+    decimals: int = 2,
+) -> float | None:
+    """Converts raw market cap in INR (e.g. yfinance `info.get('marketCap')`) to crores.
+
+    Returns `None` for missing, non-numeric, non-finite, or non-positive values.
+    """
+    if mcap_raw is None or isinstance(mcap_raw, bool):
+        return None
+    if isinstance(mcap_raw, float) and not math.isfinite(mcap_raw):
+        return None
+
+    try:
+        raw_dec = mcap_raw if isinstance(mcap_raw, Decimal) else Decimal(str(mcap_raw).strip())
+    except (InvalidOperation, ValueError):
+        return None
+
+    if not raw_dec.is_finite() or raw_dec <= 0:
+        return None
+
+    quantum = Decimal("1") if decimals <= 0 else Decimal(f"1e-{decimals}")
+    crores_dec = (raw_dec / CRORE_DIVISOR).quantize(quantum, rounding=ROUND_HALF_UP)
+    return float(crores_dec)
+
+def get_market_cap_tier_inr(market_cap: Any) -> str:
     """Categorizes asset size based on SEBI-equivalent INR thresholds."""
-    if market_cap is None or pd.isna(market_cap):
+    if is_missing_scalar(market_cap):
         return "N/A"
     try:
-        market_cap = float(market_cap)
-    except (ValueError, TypeError):
+        cap = float(market_cap)
+    except (TypeError, ValueError):
         return "N/A"
 
-    if market_cap >= 1000000000000:
+    if cap >= 1_000_000_000_000:
         return "Mega Cap"
-    elif market_cap >= 850000000000:
+    if cap >= 850_000_000_000:
         return "Large Cap"
-    elif market_cap >= 220000000000:
+    if cap >= 220_000_000_000:
         return "Mid Cap"
-    else:
-        return "Small Cap"
+    return "Small Cap"
 
 
-def calculate_holding_duration_in_weeks(entry_time, exit_time=None) -> str:
-    """
-    Computes holding duration in weeks given entry and exit times.
-    If exit_time is None (for open positions), it uses the current time.
-    """
-    if pd.isna(entry_time) or not entry_time:
+def calculate_holding_duration_in_weeks(entry_time: Any, exit_time: Any = None) -> str:
+    """Computes holding duration in weeks given entry and exit times."""
+    if is_missing_scalar(entry_time) or str(entry_time).strip() == "":
         return ""
-    
     try:
-        # Convert to datetime objects if they are strings
-        dt_entry = pd.to_datetime(entry_time, dayfirst=True, errors='coerce')
+        dt_entry = pd.to_datetime(entry_time, dayfirst=True, errors="coerce")
         if pd.isna(dt_entry):
             return ""
-            
-        if exit_time is not None and not pd.isna(exit_time) and str(exit_time).strip() != "":
-            dt_exit = pd.to_datetime(exit_time, dayfirst=True, errors='coerce')
+        if not is_missing_scalar(exit_time) and str(exit_time).strip() != "":
+            dt_exit = pd.to_datetime(exit_time, dayfirst=True, errors="coerce")
             if pd.isna(dt_exit):
                 dt_exit = datetime.now()
         else:
-            dt_exit = datetime.now()  # For open trades
-            
-        # Calculate delta in days
-        delta_days = (dt_exit - dt_entry).days
-        if delta_days < 0:
-            delta_days = 0
-            
-        # Convert to weeks
+            dt_exit = datetime.now()
+        delta_days = max((dt_exit - dt_entry).days, 0)
         weeks = delta_days / 7.0
-        
-        # Format output cleanly
-        if weeks == int(weeks):
-            return f"{int(weeks)} weeks"
-        else:
-            return f"{weeks:.1f} weeks"
-        
-    except Exception as e:
+        return f"{int(weeks)} weeks" if weeks == int(weeks) else f"{weeks:.1f} weeks"
+    except Exception:
         return ""
 
-def _clean_ticker_series(series: pd.Series) -> pd.Series:
-    """Safely cleans ticker strings by removing exchange suffixes, spaces, and converting to uppercase."""
-    if series is None or series.empty:
-        return pd.Series(dtype=str)
-    return (
-        series.astype(str)
-        .str.replace(".NS", "", regex=False)
-        .str.replace(".BO", "", regex=False)
-        .str.upper()
-        .str.strip()
-    )
+
+def _build_score_lookup(df_scored_results: pd.DataFrame) -> dict[str, dict[str, Any]]:
+    lookup: dict[str, dict[str, Any]] = {}
+    if "Ticker" not in df_scored_results.columns:
+        return lookup
+    for _, r in df_scored_results.iterrows():
+        key = normalize_symbol(r.get("Ticker"))
+        if key:
+            lookup[key] = {
+                "Market CAP AMT": r.get("Market_Cap_Amount", ""),
+                "Market CAP": r.get("Market_Cap_Tier", ""),
+                "ATH (P-66%)": r.get("ATH_Price_Grade", ""),
+                "ATP (P-75%)": r.get("ATH_Profit_Grade", ""),
+                "Nifty 500 [OTP] (P-82%)": r.get("Nifty_Alpha_Grade", ""),
+                "Sector Index (P-82%)": r.get("Sector_Alpha_Grade", ""),
+                "REVISION SCORE": r.get("Review_Score", ""),
+                "ACTION": r.get("ACTION", ""),
+            }
+    return lookup
+
+
+def _enrich_journal_df(
+    journal_df: pd.DataFrame,
+    df_scored_results: pd.DataFrame,
+    id_cols: tuple[str, ...],
+) -> pd.DataFrame:
+    if journal_df is None or journal_df.empty or df_scored_results is None or df_scored_results.empty:
+        return journal_df
+    scored_map = _build_score_lookup(df_scored_results)
+    empty_scores = {
+        "Market CAP AMT": "",
+        "Market CAP": "",
+        "ATH (P-66%)": "",
+        "ATP (P-75%)": "",
+        "Nifty 500 [OTP] (P-82%)": "",
+        "Sector Index (P-82%)": "",
+        "REVISION SCORE": "",
+        "ACTION": "",
+    }
+    rows = []
+    for _, row in journal_df.iterrows():
+        d = row.to_dict()
+        raw_id = next((row.get(c) for c in id_cols if c in row.index and not is_missing_scalar(row.get(c))), "")
+        d.update(scored_map.get(normalize_symbol(raw_id), empty_scores))
+        rows.append(d)
+    out = pd.DataFrame(rows)
+    sort_col = next((c for c in id_cols if c in out.columns), None)
+    return out.sort_values(sort_col) if sort_col else out
+
 
 def enrich_open_journal_df(
-    open_journal_df: pd.DataFrame, df_scored_results: pd.DataFrame
+    open_journal_df: pd.DataFrame,
+    df_scored_results: pd.DataFrame,
 ) -> pd.DataFrame:
-    """Enriches open_journal_df with scoring and grading columns from df_scored_results."""
-    if open_journal_df is None or open_journal_df.empty:
-        return open_journal_df
-    if df_scored_results is None or df_scored_results.empty:
-        return open_journal_df
-
-    scored_map = {}
-    for _, r in df_scored_results.iterrows():
-        t = str(r["Ticker"]).replace(".NS", "").upper().strip()
-        scored_map[t] = {
-            "Market CAP": r.get("Market_Cap_Tier", ""),
-            "ATH (P-66%)": r.get("ATH_Price_Grade", ""),
-            "ATP (P-75%)": r.get("ATH_Profit_Grade", ""),
-            "Nifty 500 [OTP] (P-82%)": r.get("Nifty_Alpha_Grade", ""),
-            "Sector Index (P-82%)": r.get("Sector_Alpha_Grade", ""),
-            "REVISION SCORE": r.get("Review_Score", ""),
-            "ACTION": r.get("ACTION", ""),
-        }
-
-    enriched_rows = []
-    for _, row in open_journal_df.iterrows():
-        inst = str(row["Instrument"]).replace(".NS", "").upper().strip()
-        d = row.to_dict()
-        scores = scored_map.get(
-            inst,
-            {
-                "Market CAP": "",
-                "ATH (P-66%)": "",
-                "ATP (P-75%)": "",
-                "Nifty 500 [OTP] (P-82%)": "",
-                "Sector Index (P-82%)": "",
-                "REVISION SCORE": "",
-                "ACTION": "",
-            },
-        )
-        d.update(scores)
-        enriched_rows.append(d)
-
-    return pd.DataFrame(enriched_rows).sort_values("Instrument")
+    return _enrich_journal_df(open_journal_df, df_scored_results, ("Instrument",))
 
 
 def enrich_closed_journal_df(
-    closed_journal_df: pd.DataFrame, df_scored_results: pd.DataFrame
+    closed_journal_df: pd.DataFrame,
+    df_scored_results: pd.DataFrame,
 ) -> pd.DataFrame:
-    """Enriches closed_journal_df with scoring and grading columns from df_scored_results."""
-    if closed_journal_df is None or closed_journal_df.empty:
-        return closed_journal_df
-    if df_scored_results is None or df_scored_results.empty:
-        return closed_journal_df
+    return _enrich_journal_df(closed_journal_df, df_scored_results, ("Instrument", "symbol"))
 
-    scored_map = {}
-    for _, r in df_scored_results.iterrows():
-        t = str(r["Ticker"]).replace(".NS", "").upper().strip()
-        scored_map[t] = {
-            "Market CAP": r.get("Market_Cap_Tier", ""),
-            "ATH (P-66%)": r.get("ATH_Price_Grade", ""),
-            "ATP (P-75%)": r.get("ATH_Profit_Grade", ""),
-            "Nifty 500 [OTP] (P-82%)": r.get("Nifty_Alpha_Grade", ""),
-            "Sector Index (P-82%)": r.get("Sector_Alpha_Grade", ""),
-            "REVISION SCORE": r.get("Review_Score", ""),
-            "ACTION": r.get("ACTION", ""),
-        }
-
-    enriched_rows = []
-    for _, row in closed_journal_df.iterrows():
-        inst = str(row.get("symbol", row.get("Instrument", ""))).replace(".NS", "").upper().strip()
-        d = row.to_dict()
-        scores = scored_map.get(
-            inst,
-            {
-                "Market CAP": "",
-                "ATH (P-66%)": "",
-                "ATP (P-75%)": "",
-                "Nifty 500 [OTP] (P-82%)": "",
-                "Sector Index (P-82%)": "",
-                "REVISION SCORE": "",
-                "ACTION": "",
-            },
-        )
-        d.update(scores)
-        enriched_rows.append(d)
-
-    return pd.DataFrame(enriched_rows).sort_values("Instrument")
 
 def build_universe_750_scores_df(
     df_scored_results: pd.DataFrame,
     total_capital: float = 150000.0,
     allocation_pct: float = 0.065,
-    open_journal_df: pd.DataFrame = None,
+    open_journal_df: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
-    """
-    Builds the universe 750 scores DataFrame with exact output columns,
-    dynamic position sizing, and automated open-trade remark checking.
-    """
     if df_scored_results is None or df_scored_results.empty:
         return pd.DataFrame()
 
-    # Extract standardized set of open symbols for remark matching
-    open_symbols = set()
+    open_symbols: set[str] = set()
     if open_journal_df is not None and not open_journal_df.empty and "Instrument" in open_journal_df.columns:
-        open_symbols = set(open_journal_df["Instrument"].astype(str).str.strip().str.upper())
+        open_symbols = {
+            normalize_symbol(s)
+            for s in open_journal_df["Instrument"].dropna()
+            if normalize_symbol(s)
+        }
 
-    assembled_rows = []
+    assembled_rows: list[dict[str, Any]] = []
     for _, row in df_scored_results.iterrows():
         ticker = row.get("Ticker", "")
-        ticker_clean = str(ticker).strip().upper()
+        ticker_key = normalize_symbol(ticker)
         stock_price = row.get("Stock_Price", 0.0)
-        
-        # Calculate allowed investment and shares dynamically
         allowed_inv = (total_capital * allocation_pct) if total_capital > 0 else 0.0
         allowed_shs = int(allowed_inv / stock_price) if stock_price and stock_price > 0 else 0
+        remarks_val = "Already In Trade" if ticker_key in open_symbols else ""
 
-        # Evaluate remarks based on open positions
-        remarks_val = (
-            "Already In Trade" if ticker_clean in open_symbols else ""
+        assembled_rows.append(
+            {
+                "Instrument": ticker,
+                "LTP": stock_price,
+                "Sector": row.get("Sector", ""),
+                "Broad Based Index": row.get("Broad_Based", row.get("Board_Based", "")),
+                "Market CAP AMT": row.get("Market_Cap_Amount", ""),
+                "Market CAP": row.get("Market_Cap_Tier", ""),
+                "Upcoming Event Date": row.get("Upcoming_Event_Date", ""),
+                "Upcoming Event Name": row.get("Upcoming_Event_Name", ""),
+                "Volatility_%": row.get("Volatility_%", 0.0),
+                "Sharpe_Ratio": row.get("Sharpe_Ratio", 0.0),
+                "ATH (P-66%)": row.get("ATH_Price_Grade", ""),
+                "ATP (P-75%)": row.get("ATH_Profit_Grade", ""),
+                "Nifty 500 [OTP] (P-82%)": row.get("Nifty_Alpha_Grade", ""),
+                "Sector Index (P-82%)": row.get("Sector_Alpha_Grade", ""),
+                "REVISION SCORE": row.get("Review_Score", ""),
+                "ACTION": row.get("ACTION", ""),
+                "Allowed Investment": allowed_inv,
+                "Allowed Shares": allowed_shs,
+                "REMARKS": remarks_val,
+            }
         )
 
-        row_data = {
-            "Instrument": ticker,
-            "LTP": stock_price,
-            "Sector": row.get("Sector", ""),
-            "Broad Based Index": row.get("Board_Based", ""),
-            "Market CAP": row.get("Market_Cap_Tier", ""),
-            "Upcoming Event Date": row.get("Upcoming_Event_Date", ""),
-            "Upcoming Event Name": row.get("Upcoming_Event_Name", ""),
-            "Volatility_%": row.get("Volatility_%", 0.0),
-            "Sharpe_Ratio": row.get("Sharpe_Ratio", 0.0),
-            "ATH (P-66%)": row.get("ATH_Price_Grade", ""),
-            "ATP (P-75%)": row.get("ATH_Profit_Grade", ""),
-            "Nifty 500 [OTP] (P-82%)": row.get("Nifty_Alpha_Grade", ""),
-            "Sector Index (P-82%)": row.get("Sector_Alpha_Grade", ""),
-            "REVISION SCORE": row.get("Review_Score", ""),
-            "ACTION": row.get("ACTION", ""),
-            "Allowed Investment": allowed_inv,
-            "Allowed Shares": allowed_shs,
-            "REMARKS": remarks_val,
-        }
-        assembled_rows.append(row_data)
-
     universe_df = pd.DataFrame(assembled_rows)
-    return universe_df.sort_values("Instrument")
-
-
-
-def _normalize_sym(val: object) -> str:
-    if val is None or (isinstance(val, float) and pd.isna(val)):
-        return ""
-    s = str(val).strip().upper()
-    return s[:-3] if s.endswith((".NS", ".BO")) else s
+    return universe_df.sort_values("Instrument") if "Instrument" in universe_df.columns else universe_df
 
 
 def ensure_universe_ranking_columns(
     universe_df: pd.DataFrame,
     source_scored_df: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
-    """
-    Ensures `universe_df` contains all 4 hierarchy columns and stock ranking columns
-    (`Review_Score`, `Nifty_Alpha`, `Current_Qtr_Profit`), backfilling from `source_scored_df`
-    or matching case-insensitive aliases when needed.
-    """
     if universe_df is None or universe_df.empty:
         return pd.DataFrame()
 
     df = universe_df.copy()
     required_cols = HIERARCHY_COLUMNS + GROUP_STOCK_RANKING_COLUMNS
 
-    # 1. Resolve case/alias variants into canonical column names
     lower_map = {str(c).strip().lower(): c for c in df.columns}
     for target_col in required_cols:
         if target_col not in df.columns:
@@ -336,53 +266,44 @@ def ensure_universe_ranking_columns(
                     df[target_col] = df[matched]
                     break
 
-    # 2. Backfill missing or all-null required columns from source_scored_df by symbol
     if source_scored_df is not None and not source_scored_df.empty:
         u_sym_col = next((c for c in ("Instrument", "Ticker", "Symbol") if c in df.columns), None)
-        s_sym_col = next(
-            (c for c in ("Instrument", "Ticker", "Symbol") if c in source_scored_df.columns),
-            None,
-        )
-
+        s_sym_col = next((c for c in ("Instrument", "Ticker", "Symbol") if c in source_scored_df.columns), None)
         if u_sym_col and s_sym_col:
             src = source_scored_df.copy()
             src_lower = {str(c).strip().lower(): c for c in src.columns}
-            src["_sym_key"] = src[s_sym_col].apply(_normalize_sym)
-            src = src[src["_sym_key"] != ""].drop_duplicates(subset=["_sym_key"], keep="first")
-            src_indexed = src.set_index("_sym_key")
-
-            df["_sym_key"] = df[u_sym_col].apply(_normalize_sym)
+            src["_sym_key"] = src[s_sym_col].apply(normalize_symbol)
+            src = (
+                src[src["_sym_key"] != ""]
+                .drop_duplicates(subset=["_sym_key"], keep="first")
+                .set_index("_sym_key")
+            )
+            df["_sym_key"] = df[u_sym_col].apply(normalize_symbol)
 
             for target_col in required_cols:
-                needs_fill = target_col not in df.columns or df[target_col].isna().all()
-                if not needs_fill:
+                if target_col in df.columns and not df[target_col].isna().all():
                     continue
-
-                src_col_name = target_col if target_col in src_indexed.columns else None
-                if not src_col_name:
-                    for alias in COLUMN_ALIASES.get(target_col, [target_col]):
-                        m = src_lower.get(alias.strip().lower())
-                        if m and m in src_indexed.columns:
-                            src_col_name = m
-                            break
-
+                src_col_name = target_col if target_col in src.columns else next(
+                    (
+                        src_lower[a.strip().lower()]
+                        for a in COLUMN_ALIASES.get(target_col, [target_col])
+                        if a.strip().lower() in src_lower and src_lower[a.strip().lower()] in src.columns
+                    ),
+                    None,
+                )
                 if src_col_name:
-                    mapped_vals = df["_sym_key"].map(src_indexed[src_col_name])
-                    if target_col in df.columns:
-                        df[target_col] = df[target_col].combine_first(mapped_vals)
-                    else:
-                        df[target_col] = mapped_vals
-
+                    mapped_vals = df["_sym_key"].map(src[src_col_name])
+                    df[target_col] = (
+                        df[target_col].combine_first(mapped_vals)
+                        if target_col in df.columns
+                        else mapped_vals
+                    )
             df = df.drop(columns=["_sym_key"])
 
-    # 3. Guarantee every required column exists even if completely unavailable
     for target_col in required_cols:
         if target_col not in df.columns:
             df[target_col] = pd.NA
-
-    # 4. Enforce numeric dtype on stock ranking metrics
     for num_col in GROUP_STOCK_RANKING_COLUMNS:
         if num_col in df.columns:
             df[num_col] = pd.to_numeric(df[num_col], errors="coerce")
-
     return df

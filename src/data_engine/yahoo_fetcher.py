@@ -1,31 +1,25 @@
+from __future__ import annotations
+
 import io
 import logging
 import os
+import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import Any
 
 import pandas as pd
 import yfinance as yf
 
+from config.settings import DEFAULT_HEADERS, NIFTY_1000_HEADERS
+from src.utils.common import normalize_symbol, to_yahoo_ticker
+
 logger = logging.getLogger(__name__)
 
-DEFAULT_HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/115.0.0.0 Safari/537.36"
-    )
-}
+DEFAULT_NIFTY_1000_URL = (
+    "https://www.niftyindices.com/IndexConstituent/ind_nifty1000EqualWeight_list.csv"
+)
 
-NIFTY_1000_HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/124.0.0.0 Safari/537.36"
-    ),
-    "Referer": "https://www.niftyindices.com/",
-    "Accept": "text/csv,text/plain,*/*",
-}
 
 def _extract_symbols_from_df(df: pd.DataFrame) -> list[str] | None:
     """Extracts cleaned uppercase symbol strings from a constituent DataFrame."""
@@ -36,43 +30,36 @@ def _extract_symbols_from_df(df: pd.DataFrame) -> list[str] | None:
         if not eq_df.empty:
             df = eq_df
 
-    symbol_col = [col for col in df.columns if "SYMBOL" in col]
+    symbol_col = next((col for col in df.columns if "SYMBOL" in col), None)
     if not symbol_col:
         return None
 
-    symbols = (
-        df[symbol_col[0]]
-        .dropna()
-        .astype(str)
-        .str.strip()
-        .str.upper()
-        .tolist()
-    )
-    return [s for s in symbols if s] or None
+    symbols = [normalize_symbol(s) for s in df[symbol_col].dropna()]
+    cleaned = [s for s in symbols if s]
+    return cleaned or None
 
 
-def fetch_csv_with_fallbacks(urls, headers=None):
-    """Tries to download a CSV from a list of fallback URLs and returns clean symbols."""
+def fetch_csv_with_fallbacks(urls: list[str], headers: dict[str, str] | None = None) -> list[str] | None:
+    """Tries to download a CSV from fallback URLs and returns clean symbols."""
     req_headers = headers or DEFAULT_HEADERS
     for url in urls:
         try:
             req = urllib.request.Request(url, headers=req_headers)
             with urllib.request.urlopen(req, timeout=15) as response:
                 csv_data = response.read().decode("utf-8", errors="ignore")
-            df = pd.read_csv(io.StringIO(csv_data))
-            symbols = _extract_symbols_from_df(df)
+            symbols = _extract_symbols_from_df(pd.read_csv(io.StringIO(csv_data)))
             if symbols:
                 return symbols
-        except Exception:
-            continue
+        except Exception as exc:
+            logger.debug("Fallback CSV fetch failed for %s: %s", url, exc)
     return None
 
 
 def load_symbols_from_csv_or_urls(
     sources: list[str],
-    headers: dict | None = None,
+    headers: dict[str, str] | None = None,
 ) -> list[str] | None:
-    """Loads ticker symbols from local CSV file paths first, then remote URLs."""
+    """Loads ticker symbols from local CSV paths first, then remote URLs."""
     req_headers = headers or NIFTY_1000_HEADERS
     for src in sources:
         if not src:
@@ -80,21 +67,20 @@ def load_symbols_from_csv_or_urls(
         try:
             if os.path.exists(src):
                 df = pd.read_csv(src)
-                print("nifty 1000 from csv")
+                logger.info("Loaded Nifty 1000 source from local CSV: %s", src)
             else:
                 req = urllib.request.Request(src, headers=req_headers)
-                print("nifty 1000 from url")
+                logger.info("Fetching Nifty 1000 source from URL: %s", src)
                 with urllib.request.urlopen(req, timeout=15) as response:
                     csv_data = response.read().decode("utf-8", errors="ignore")
                 df = pd.read_csv(io.StringIO(csv_data))
 
             symbols = _extract_symbols_from_df(df)
             if symbols:
-                logger.info(f"Loaded {len(symbols)} symbols from '{src}'.")
+                logger.info("Loaded %d symbols from '%s'.", len(symbols), src)
                 return symbols
         except Exception as exc:
-            logger.debug(f"Could not load symbols from '{src}': {exc}")
-            continue
+            logger.debug("Could not load symbols from '%s': %s", src, exc)
     return None
 
 
@@ -102,23 +88,19 @@ def _to_ns_tickers(symbols: list[str] | None) -> list[str]:
     """Converts raw NSE symbols into deduplicated '.NS' tickers preserving order."""
     if not symbols:
         return []
-    out = []
-    seen = set()
+    out: list[str] = []
+    seen: set[str] = set()
     for raw in symbols:
-        sym = str(raw).strip().upper()
-        if not sym:
-            continue
-        ticker = sym if sym.endswith(".NS") else f"{sym}.NS"
-        if ticker not in seen:
+        ticker = to_yahoo_ticker(raw)
+        if ticker and ticker not in seen:
             seen.add(ticker)
             out.append(ticker)
     return out
 
 
-def fetch_nifty_750_universe():
+def fetch_nifty_750_universe() -> tuple[list[str], dict[str, str]]:
     """Downloads official constituent lists from NSE India for the Nifty 750 universe."""
     headers = DEFAULT_HEADERS
-
     url_map = {
         "NIFTY 50": [
             "https://archives.nseindia.com/content/indices/ind_nifty50list.csv",
@@ -148,219 +130,146 @@ def fetch_nifty_750_universe():
         ],
     }
 
-    ticker_to_board = {}
-    classified_tickers = []
-    seen = set()
+    ticker_to_board: dict[str, str] = {}
+    classified_tickers: list[str] = []
+    seen: set[str] = set()
 
-    def _add_tickers(raw_symbols, board_label, source_label):
+    def _add_tickers(raw_symbols: list[str] | None, board_label: str) -> int:
         if not raw_symbols:
             return 0
-        cleaned_raw = [str(s).strip().upper() for s in raw_symbols if str(s).strip()]
-        ns_list = _to_ns_tickers(cleaned_raw)
-        ns_set = {str(t).strip().upper() for t in ns_list if str(t).strip()}
-
-        dropped = sorted(
-            {sym for sym in cleaned_raw if f"{sym}.NS" not in ns_set and sym not in ns_set}
-        )
-        if dropped:
-            logger.info(
-                f"-> [{source_label}] Filtered/dropped {len(dropped)} raw symbols during normalization: {dropped}"
-            )
-
         added = 0
-        for ticker in ns_list:
-            norm_ticker = str(ticker).strip().upper()
-            if norm_ticker and norm_ticker not in seen:
-                seen.add(norm_ticker)
-                classified_tickers.append(norm_ticker)
-                ticker_to_board[norm_ticker] = board_label
+        for ticker in _to_ns_tickers(raw_symbols):
+            if ticker not in seen:
+                seen.add(ticker)
+                classified_tickers.append(ticker)
+                ticker_to_board[ticker] = board_label
                 added += 1
         return added
 
-    logger.info("Fetching Nifty 750 constituents from NSE India...")
-
-    # 1. Fetch board classifications from the four core sub-indices (ordered largest -> smallest)
-    board_indices = [
-        "NIFTY 50",
-        "NIFTY NEXT 50",
-        "NIFTY MIDCAP 150",
-        "NIFTY SMALLCAP 250",
-    ]
-    for index_name in board_indices:
+    for index_name in ("NIFTY 50", "NIFTY NEXT 50", "NIFTY MIDCAP 150", "NIFTY SMALLCAP 250"):
         symbols = fetch_csv_with_fallbacks(url_map[index_name], headers)
         if symbols:
-            added = _add_tickers(symbols, index_name, index_name)
-            logger.info(
-                f"-> Loaded {len(symbols)} raw symbols for {index_name} ({added} new unique tickers added)"
-            )
+            added = _add_tickers(symbols, index_name)
+            logger.info("Loaded %d symbols for %s (%d new).", len(symbols), index_name, added)
         else:
-            logger.info(f"[Warning] Failed to fetch {index_name}")
+            logger.warning("Failed to fetch %s.", index_name)
 
-    # 2. Fetch NIFTY TOTAL MARKET as authoritative Nifty 750 universe source
-    total_market_symbols = fetch_csv_with_fallbacks(
-        url_map["NIFTY TOTAL MARKET"], headers
-    )
+    total_market_symbols = fetch_csv_with_fallbacks(url_map["NIFTY TOTAL MARKET"], headers)
     if total_market_symbols:
-        added_from_tm = _add_tickers(
-            total_market_symbols,
-            "NIFTY TOTAL MARKET",
-            "NIFTY TOTAL MARKET",
-        )
-        logger.info(
-            f"-> Successfully loaded {len(total_market_symbols)} symbols for NIFTY TOTAL MARKET "
-            f"({added_from_tm} additional tickers not in sub-indices)"
-        )
+        added_tm = _add_tickers(total_market_symbols, "NIFTY TOTAL MARKET")
+        logger.info("Loaded %d symbols for NIFTY TOTAL MARKET (%d new).", len(total_market_symbols), added_tm)
     elif not classified_tickers:
-        logger.info(
-            "[Error] Critical failure: Could not fetch NIFTY TOTAL MARKET or core Nifty 750 index lists."
-        )
-
-    logger.info(f"Total unique Nifty 750 tickers loaded: {len(classified_tickers)}\n")
+        logger.error("Could not fetch NIFTY TOTAL MARKET or core Nifty 750 lists.")
 
     return classified_tickers, ticker_to_board
-
-
-DEFAULT_NIFTY_1000_URL = (
-    "https://www.niftyindices.com/IndexConstituent/ind_nifty1000EqualWeight_list.csv"
-)
 
 
 def fetch_top_1000_nse_universe(
     nifty_750_tickers: list[str] | None = None,
     custom_1000_sources: list[str] | None = None,
 ) -> list[str]:
-    """Loads Nifty 1000 symbols strictly from `DEFAULT_NIFTY_1000_URL`
-    (plus any explicit `custom_1000_sources`), without fallback scraping.
-    """
+    """Loads Nifty 1000 symbols from custom sources and DEFAULT_NIFTY_1000_URL."""
+    _ = nifty_750_tickers
     sources = (custom_1000_sources or []) + [DEFAULT_NIFTY_1000_URL]
-
     loaded_1000 = load_symbols_from_csv_or_urls(sources, NIFTY_1000_HEADERS)
     if not loaded_1000:
-        logger.warning(
-            f"Could not fetch Nifty 1000 list from {DEFAULT_NIFTY_1000_URL}; "
-            "returning empty list (fallback disabled)."
-        )
+        logger.warning("Could not fetch Nifty 1000 list from %s.", DEFAULT_NIFTY_1000_URL)
         return []
-
-    tickers_1000 = list(dict.fromkeys(_to_ns_tickers(loaded_1000)))
-    logger.info(f"Loaded {len(tickers_1000)} Nifty 1000 tickers from {DEFAULT_NIFTY_1000_URL}.")
-    return tickers_1000
+    return _to_ns_tickers(loaded_1000)
 
 
 def fetch_nifty_1000_minus_750_universe(
     nifty_750_tickers: list[str] | None = None,
     top_1000_tickers: list[str] | None = None,
     custom_1000_sources: list[str] | None = None,
-):
-    """Returns (delta_tickers, ticker_to_board) representing Nifty 1000 minus Nifty 750."""
+) -> tuple[list[str], dict[str, str]]:
+    """Returns (delta_tickers, ticker_to_board) for Nifty 1000 minus Nifty 750."""
     base_750, base_board_map = (
-        (nifty_750_tickers, {})
-        if nifty_750_tickers is not None
-        else fetch_nifty_750_universe()
+        (nifty_750_tickers, {}) if nifty_750_tickers is not None else fetch_nifty_750_universe()
     )
     set_750 = set(_to_ns_tickers(base_750))
-
     pool_1000 = (
-        list(dict.fromkeys(_to_ns_tickers(top_1000_tickers)))
+        _to_ns_tickers(top_1000_tickers)
         if top_1000_tickers is not None
-        else fetch_top_1000_nse_universe(
-            nifty_750_tickers=list(set_750),
-            custom_1000_sources=custom_1000_sources,
-        )
+        else fetch_top_1000_nse_universe(list(set_750), custom_1000_sources=custom_1000_sources)
     )
-
     delta_tickers = [t for t in pool_1000 if t not in set_750]
-    ticker_to_board = {
-        t: base_board_map.get(t, "NIFTY 1000 EX-750") for t in delta_tickers
-    }
-
-    logger.info(
-        f"Nifty 1000 minus Nifty 750 count: {len(delta_tickers)} tickers "
-        f"(from {len(pool_1000)} in 1000-pool minus {len(set_750)} in 750-universe)."
-    )
+    ticker_to_board = {t: base_board_map.get(t, "NIFTY 1000 EX-750") for t in delta_tickers}
     return delta_tickers, ticker_to_board
 
-def fetch_single_ticker_history(ticker: str, period: str = "5y") -> pd.DataFrame:
+
+def fetch_single_ticker_history(
+    ticker: str,
+    period: str = "5y",
+    max_retries: int = 2,
+) -> pd.DataFrame:
     """Fetches historical OHLCV data for a single stock ticker from Yahoo Finance."""
-    yahoo_ticker = ticker if ".NS" in ticker or "." in ticker else f"{ticker}.NS"
-
-    try:
-        stock = yf.Ticker(yahoo_ticker)
-        df = stock.history(period=period, auto_adjust=True)
-
-        if df.empty:
-            logger.warning(f"No historical data returned for {yahoo_ticker}")
-            return pd.DataFrame()
-
-        df = df.reset_index()
-        df["Instrument"] = ticker.replace(".NS", "").upper()
-
-        rename_map = {
-            "Date": "date",
-            "Open": "open",
-            "High": "high",
-            "Low": "low",
-            "Close": "close",
-            "Volume": "volume",
-        }
-        df = df.rename(columns=rename_map)
-
-        cols_to_keep = [
-            c
-            for c in ["date", "Instrument", "open", "high", "low", "close", "volume"]
-            if c in df.columns
-        ]
-        return df[cols_to_keep]
-
-    except Exception as e:
-        logger.error(f"Error fetching data for {yahoo_ticker}: {e}")
+    yahoo_ticker = to_yahoo_ticker(ticker)
+    if not yahoo_ticker:
         return pd.DataFrame()
+
+    for attempt in range(1, max_retries + 1):
+        try:
+            df = yf.Ticker(yahoo_ticker).history(period=period, auto_adjust=True)
+            if df is None or df.empty:
+                logger.warning("No historical data returned for %s", yahoo_ticker)
+                return pd.DataFrame()
+
+            df = df.reset_index()
+            df["Instrument"] = normalize_symbol(ticker)
+            df = df.rename(
+                columns={
+                    "Date": "date",
+                    "Open": "open",
+                    "High": "high",
+                    "Low": "low",
+                    "Close": "close",
+                    "Volume": "volume",
+                }
+            )
+            cols = [c for c in ["date", "Instrument", "open", "high", "low", "close", "volume"] if c in df.columns]
+            return df[cols]
+        except Exception as exc:
+            if attempt == max_retries:
+                logger.error("Error fetching data for %s: %s", yahoo_ticker, exc)
+                return pd.DataFrame()
+            time.sleep(0.5 * attempt)
+
+    return pd.DataFrame()
 
 
 def fetch_historical_data(
-    tickers: list,
+    tickers: list[str],
     period: str = "5y",
     multi_threaded: bool = True,
     max_workers: int = 10,
 ) -> pd.DataFrame:
-    """
-    Fetches historical data for a list of tickers.
-    Pass multi_threaded=True for concurrent fetching or multi_threaded=False for sequential iteration.
-    """
+    """Fetches historical OHLCV rows for a list of tickers."""
     logger.info(
-        f"Starting historical fetch for {len(tickers)} tickers "
-        f"(Period: {period}, Multi-threaded: {multi_threaded})..."
+        "Starting historical fetch for %d tickers (period=%s, multi_threaded=%s).",
+        len(tickers),
+        period,
+        multi_threaded,
     )
-    all_data = []
+    all_data: list[pd.DataFrame] = []
 
     if multi_threaded:
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            future_to_ticker = {
-                executor.submit(fetch_single_ticker_history, ticker, period): ticker
-                for ticker in tickers
-            }
-
-            for future in as_completed(future_to_ticker):
-                ticker = future_to_ticker[future]
+            futures = {executor.submit(fetch_single_ticker_history, t, period): t for t in tickers}
+            for future in as_completed(futures):
+                ticker = futures[future]
                 try:
                     df = future.result()
                     if not df.empty:
                         all_data.append(df)
-                except Exception as e:
-                    logger.error(f"Thread failed for {ticker}: {e}")
+                except Exception as exc:
+                    logger.error("Thread failed for %s: %s", ticker, exc)
     else:
         for ticker in tickers:
-            try:
-                df = fetch_single_ticker_history(ticker, period)
-                if not df.empty:
-                    all_data.append(df)
-            except Exception as e:
-                logger.error(f"Sequential fetch failed for {ticker}: {e}")
+            df = fetch_single_ticker_history(ticker, period)
+            if not df.empty:
+                all_data.append(df)
 
     if not all_data:
-        logger.warning("Historical fetch returned no data across all tickers.")
         return pd.DataFrame()
-
-    combined_df = pd.concat(all_data, ignore_index=True)
-    logger.info(f"Historical fetch complete. Total rows fetched: {len(combined_df)}")
-    return combined_df
+    return pd.concat(all_data, ignore_index=True)

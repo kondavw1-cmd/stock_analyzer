@@ -4,42 +4,25 @@ from typing import Any
 
 import streamlit as st
 
-ROLE_PERMISSIONS: dict[str, set[str]] = {
-    "admin": {
-        "view",
-        "edit_remarks",
-        "view_common_pages",
-        "upload_tradebook",
-        "upsert_classification",
-        "run_pipelines",
-    },
-    "trader": {
-        "view",
-        "edit_remarks",
-    },
-    "viewer": {
-        "view",
-    },
-}
-
-COMMON_PAGE_PERMISSIONS: dict[str, str] = {
-    "📁 Tradebook Upload": "upload_tradebook",
-    "🏷️ 4-Level Classification": "upsert_classification",
-    "⚙️ Pipeline Runs": "run_pipelines",
-}
+from config.settings import ADMIN_PAGES_PERMISSION, ROLE_PERMISSIONS
+from src.ui.common import AUTH_SESSION_KEYS
 
 
 def _build_session_client(access_token: str | None, refresh_token: str | None) -> Any:
     if not access_token or not refresh_token:
         return None
     try:
-        from src.utils.supabase_client import get_supabase_client
+        from src.db.supabase_client import create_supabase_client
 
-        client = get_supabase_client()
+        client = create_supabase_client()
         if client is not None:
             client.auth.set_session(access_token, refresh_token)
         return client
-    except Exception:
+    except ImportError:
+        # Fallback if a dedicated factory isn't exposed yet; avoid mutating cached singletons.
+        return None
+    except Exception as exc:
+        st.warning(f"Session client setup warning: {exc}")
         return None
 
 
@@ -71,7 +54,7 @@ def has_role(*roles: str) -> bool:
     return get_current_role() in {r.lower() for r in roles}
 
 
-def get_allowed_groups(all_groups: dict[str, dict]) -> dict[str, dict]:
+def get_allowed_groups(all_groups: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
     profile = get_current_profile()
     if "allowed_groups" not in profile or profile.get("allowed_groups") is None:
         return all_groups
@@ -85,12 +68,11 @@ def get_allowed_common_pages(all_common_pages: list[str]) -> list[str]:
     return [
         page
         for page in all_common_pages
-        if has_permission(COMMON_PAGE_PERMISSIONS.get(page, "view_common_pages"))
+        if has_permission(ADMIN_PAGES_PERMISSION.get(page, "view_common_pages"))
     ]
 
 
 def logout(supabase: Any = None) -> None:
-    """Signs out of Supabase (if provided) and clears local auth + cache state."""
     authed_client = st.session_state.get("_authed_supabase_client")
     for client in (authed_client, supabase):
         if client is not None:
@@ -98,16 +80,9 @@ def logout(supabase: Any = None) -> None:
                 client.auth.sign_out()
                 break
             except Exception:
-                pass
+                continue
 
-    for key in (
-        "auth_user",
-        "auth_access_token",
-        "auth_refresh_token",
-        "user_profile",
-        "_authed_supabase_client",
-        "parsed_classification_rows",
-    ):
+    for key in AUTH_SESSION_KEYS:
         st.session_state.pop(key, None)
 
     st.cache_data.clear()
@@ -115,7 +90,6 @@ def logout(supabase: Any = None) -> None:
 
 
 def render_logout_sidebar(supabase: Any = None) -> None:
-    """Renders the logged-in user badge, role, and a Sign Out button in the sidebar."""
     user = st.session_state.get("auth_user")
     if not user:
         return
@@ -125,12 +99,11 @@ def render_logout_sidebar(supabase: Any = None) -> None:
     st.sidebar.markdown("---")
     st.sidebar.caption(f"Signed in as **{email}**")
     st.sidebar.caption(f"Role: `{role}`")
-    if st.sidebar.button("Sign Out", use_container_width=True, key="auth_sign_out_btn"):
+    if st.sidebar.button("Sign Out", width="stretch", key="auth_sign_out_btn"):
         logout(supabase)
 
 
 def require_login(supabase: Any, app_title: str = "Portfolio Momentum Dashboard") -> bool:
-    """Renders the login gate if unauthenticated. Returns True when authenticated."""
     if is_authenticated():
         return True
 
@@ -142,7 +115,7 @@ def require_login(supabase: Any, app_title: str = "Portfolio Momentum Dashboard"
         with st.form("login_form", clear_on_submit=False):
             email = st.text_input("Email", placeholder="you@example.com")
             password = st.text_input("Password", type="password", placeholder="••••••••")
-            submitted = st.form_submit_button("Sign In", type="primary", use_container_width=True)
+            submitted = st.form_submit_button("Sign In", type="primary", width="stretch")
 
         if submitted:
             email_clean = email.strip().lower()

@@ -3,20 +3,10 @@ from __future__ import annotations
 from typing import Any
 import pandas as pd
 
-HIERARCHY_COLUMNS = [
-    "Macro Economic Sector",
-    "Sector",
-    "Industry",
-    "Basic Industry",
-]
-
-HIERARCHY_DEFAULTS = {
-    "Macro Economic Sector": "MISCELLANEOUS",
-    "Sector": "MISCELLANEOUS",
-    "Industry": "MISCELLANEOUS",
-    "Basic Industry": "MISCELLANEOUS",
-}
-
+from config.settings import (
+    HIERARCHY_COLUMNS,
+    HIERARCHY_DEFAULTS,
+)
 
 def normalize_instrument(instrument: str | None) -> str:
     if not instrument:

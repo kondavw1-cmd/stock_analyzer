@@ -2,8 +2,7 @@ name: Daily Price Monitor Pipeline
 
 on:
   schedule:
-    # Triggers every hour from 03:15 UTC to 09:15 UTC (8:45 AM to 2:45 PM IST) Mon-Fri
-    - cron: '15 3,4,5,6,7,8,9 * * 1-5'
+    - cron: '30 10 * * 1-5'
   workflow_dispatch:
 
 jobs:
@@ -31,4 +30,4 @@ jobs:
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
         run: |
-          uv run python src/trading/price_monitor.py
+          uv run python monitor_cli.py --alerts all --schedule --holidays 2026-12-25,2027-01-26,2027-03-10,2027-03-22,2027-03-26,2027-04-14,2027-04-15,2027-04-19,2027-05-17,2027-06-16,2027-10-29

@@ -6,6 +6,7 @@ CREATE TABLE public.universe_of_750_stocks_scores (
     "Industry" TEXT,
     "Basic Industry" TEXT,
     "Broad Based Index" TEXT,
+    "Market CAP AMT" NUMERIC(16, 2),
     "Market CAP" TEXT,
     "Upcoming Event Date" TEXT,
     "Upcoming Event Name" TEXT,
@@ -20,10 +21,10 @@ CREATE TABLE public.universe_of_750_stocks_scores (
     "REMARKS" TEXT,
     "REVISION SCORE" NUMERIC NOT NULL,
     "ACTION" TEXT NOT NULL,
-    "Week 1" TEXT,
-    "Week 2" TEXT,
-    "Week 3" TEXT,
-    "Week 4" TEXT,
+    "Month 1" TEXT,
+    "Month 2" TEXT,
+    "Month 3" TEXT,
+    "Month 4" TEXT,
     "Created At" VARCHAR(10) NOT NULL,                    -- Format: "YYYY-MM-DD"
     "Last Updated At" VARCHAR(10) NOT NULL                   -- Format: "YYYY-MM-DD"
 );

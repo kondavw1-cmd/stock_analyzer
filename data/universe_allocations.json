@@ -1,0 +1,14 @@
+{
+  "nifty_1000_ex_750": {
+    "total_capital": 150000.0,
+    "num_stocks": 15,
+    "allocation_pct": 0.065,
+    "allowed_risk_pct": 0.01
+  },
+  "nifty_750": {
+    "total_capital": 300000.0,
+    "num_stocks": 15,
+    "allocation_pct": 0.065,
+    "allowed_risk_pct": 0.01
+  }
+}

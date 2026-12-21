@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sys
+from datetime import datetime
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -9,9 +10,10 @@ if str(PROJECT_ROOT) not in sys.path:
 
 import streamlit as st
 
-from config.universes import COMMON_PAGES, UNIVERSE_GROUPS
+from config.settings import ADMIN_PAGES, UNIVERSE_GROUPS
+from src.db.supabase_repo import load_supabase
 from src.ui.auth import (
-    COMMON_PAGE_PERMISSIONS,
+    ADMIN_PAGES_PERMISSION,
     get_allowed_common_pages,
     get_allowed_groups,
     has_permission,
@@ -24,10 +26,9 @@ from src.ui.pages.closed_history_page import page_closed_history
 from src.ui.pages.open_positions_page import page_open_positions
 from src.ui.pages.pipeline_runs_page import page_pipeline_runs
 from src.ui.pages.sector_momentum_page import page_sector_momentum
-from src.ui.pages.stock_universe_page import page_stock_universe
 from src.ui.pages.tradebook_upload_page import page_tradebook_upload
+from src.ui.sidebar_position_sizing import render_sidebar_position_sizing
 from src.ui.styling import inject_dashboard_styles
-from src.utils.supabase_repo import load_supabase
 
 st.set_page_config(
     page_title="Stock Analyzer & Portfolio Dashboard",
@@ -35,6 +36,8 @@ st.set_page_config(
     layout="wide",
 )
 inject_dashboard_styles()
+
+DEFAULT_GROUP_PAGE = "📂 Open Positions"
 
 
 def _ensure_authenticated(supabase) -> None:
@@ -59,6 +62,19 @@ def _ensure_authenticated(supabase) -> None:
         st.stop()
 
 
+def _refresh_dashboard_cache() -> None:
+    st.cache_data.clear()
+    for key in list(st.session_state.keys()):
+        if (
+            key.endswith("_univ_remarks_status")
+            or key.endswith("_remarks_status")
+            or key.endswith("_alloc_status")
+            or key == "last_universe_df"
+        ):
+            st.session_state.pop(key, None)
+    st.session_state["last_cache_refresh_at"] = datetime.now().strftime("%H:%M:%S")
+
+
 def main() -> None:
     supabase = load_supabase()
     _ensure_authenticated(supabase)
@@ -69,10 +85,28 @@ def main() -> None:
         render_logout_sidebar(supabase)
         st.stop()
 
-    allowed_common_pages = get_allowed_common_pages(list(COMMON_PAGES))
+    allowed_common_pages = get_allowed_common_pages(list(ADMIN_PAGES))
     common_options = ["(None)", *allowed_common_pages]
 
     with st.sidebar:
+        st.markdown("## Stock Analyzer")
+        col_refresh, col_sync = st.columns([1.35, 1])
+        with col_refresh:
+            refresh_clicked = st.button(
+                "🔄 Refresh Cache",
+                key="sidebar_refresh_cache",
+                width="stretch",
+                help="Clear cached Supabase data and reload fresh tables.",
+            )
+        with col_sync:
+            last_refresh = st.session_state.get("last_cache_refresh_at")
+            st.caption(f"Synced {last_refresh}" if last_refresh else "Cached")
+
+        if refresh_clicked:
+            _refresh_dashboard_cache()
+            st.rerun()
+
+        st.markdown("---")
         st.markdown("### Stock Universe Group")
         group_names = list(allowed_groups.keys())
         selected_group = st.radio(
@@ -84,11 +118,13 @@ def main() -> None:
         group_cfg = allowed_groups[selected_group]
 
         group_pages = [
-            "📂 Open Positions",
+            DEFAULT_GROUP_PAGE,
             "📜 Closed Trade History",
-            group_cfg["universe_label"],
             "🚀 Sector Momentum",
         ]
+        nav_group_key = f"nav_group_{group_cfg['key_prefix']}"
+        if st.session_state.get(nav_group_key) not in group_pages:
+            st.session_state[nav_group_key] = DEFAULT_GROUP_PAGE
 
         st.markdown("---")
         st.markdown(f"### {selected_group} Pages")
@@ -96,7 +132,13 @@ def main() -> None:
             "Group Pages",
             group_pages,
             label_visibility="collapsed",
-            key=f"nav_group_{group_cfg['key_prefix']}",
+            key=nav_group_key,
+        )
+
+        render_sidebar_position_sizing(
+            uni_key=str(group_cfg.get("key_prefix") or "nifty_750"),
+            universe_label=selected_group,
+            expanded=False,
         )
 
         if allowed_common_pages:
@@ -116,8 +158,8 @@ def main() -> None:
 
     if "last_nav_source" not in st.session_state:
         st.session_state["last_nav_source"] = "group"
-    if "prev_group_page" not in st.session_state:
-        st.session_state["prev_group_page"] = selected_page
+    if st.session_state.get("prev_group_page") not in group_pages:
+        st.session_state["prev_group_page"] = DEFAULT_GROUP_PAGE
     if "prev_common_page" not in st.session_state:
         st.session_state["prev_common_page"] = selected_common
 
@@ -138,8 +180,8 @@ def main() -> None:
         else selected_page
     )
 
-    if active_page in COMMON_PAGE_PERMISSIONS:
-        req_perm = COMMON_PAGE_PERMISSIONS[active_page]
+    if active_page in ADMIN_PAGES_PERMISSION:
+        req_perm = ADMIN_PAGES_PERMISSION[active_page]
         if not has_permission(req_perm):
             st.error("You do not have permission to access this page.")
             st.stop()
@@ -148,8 +190,6 @@ def main() -> None:
         page_open_positions(selected_group, group_cfg)
     elif active_page == "📜 Closed Trade History":
         page_closed_history(selected_group, group_cfg)
-    elif active_page == group_cfg["universe_label"]:
-        page_stock_universe(selected_group, group_cfg)
     elif active_page == "🚀 Sector Momentum":
         page_sector_momentum(selected_group, group_cfg)
     elif active_page == "⚙️ Pipeline Runs":
@@ -158,6 +198,8 @@ def main() -> None:
         page_tradebook_upload()
     elif active_page == "🏷️ 4-Level Classification":
         page_four_level_classification()
+    else:
+        page_open_positions(selected_group, group_cfg)
 
 
 if __name__ == "__main__":

@@ -18,6 +18,7 @@ CREATE TABLE public.open_partial_journal (
     "Invested Allocation %" NUMERIC,
     "Current Value Allocation %" NUMERIC,
     "Defined SL [RISK]" NUMERIC,
+    "Market CAP AMT" NUMERIC(16, 2),
     "Market CAP" TEXT,
     "ATH (P-66%)" NUMERIC,
     "ATP (P-75%)" NUMERIC,

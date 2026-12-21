@@ -1,8 +1,14 @@
 from __future__ import annotations
 
-import numpy as np
+import math
+import numbers
+from typing import Any
+
 import pandas as pd
 import streamlit as st
+
+NEAR_SL_BUFFER_RATIO = 1.02
+TRAIL_TRIM_THRESHOLD_PCT = 20.0
 
 
 def inject_dashboard_styles() -> None:
@@ -35,14 +41,6 @@ def inject_dashboard_styles() -> None:
             border-radius: 4px;
             margin-left: 6px;
         }
-        .status-chip-ok {
-            color: #198754;
-            font-weight: 600;
-        }
-        .status-chip-err {
-            color: #df514c;
-            font-weight: 600;
-        }
         </style>
         """,
         unsafe_allow_html=True,
@@ -52,14 +50,22 @@ def inject_dashboard_styles() -> None:
 def format_indian_number(val: float, decimals: int = 2, show_plus: bool = False) -> str:
     if val is None or pd.isna(val):
         return "-"
+    num = float(val)
+    if not math.isfinite(num):
+        return "-"
+
+    rounded = round(num, decimals)
+    if rounded == 0.0:
+        rounded = 0.0
+
     sign = ""
-    if val < 0:
+    if rounded < 0:
         sign = "-"
-        val = abs(val)
-    elif show_plus and val > 0:
+    elif show_plus and rounded > 0:
         sign = "+"
 
-    formatted = f"{val:,.{decimals}f}"
+    abs_val = abs(rounded)
+    formatted = f"{abs_val:,.{decimals}f}"
     parts = formatted.split(".")
     int_part = parts[0].replace(",", "")
     dec_part = f".{parts[1]}" if len(parts) > 1 else ""
@@ -67,7 +73,7 @@ def format_indian_number(val: float, decimals: int = 2, show_plus: bool = False)
     if len(int_part) > 3:
         last3 = int_part[-3:]
         rest = int_part[:-3]
-        groups = []
+        groups: list[str] = []
         while len(rest) > 2:
             groups.insert(0, rest[-2:])
             rest = rest[:-2]
@@ -81,29 +87,45 @@ def format_indian_number(val: float, decimals: int = 2, show_plus: bool = False)
 def format_pct(val: float, show_plus: bool = True) -> str:
     if val is None or pd.isna(val):
         return "-"
-    sign = "+" if (show_plus and val > 0) else ""
-    return f"{sign}{val:.2f}%"
+    num = round(float(val), 2)
+    if num == 0.0:
+        num = 0.0
+    sign = "+" if (show_plus and num > 0) else ""
+    return f"{sign}{num:.2f}%"
 
 
-def color_pnl_cell(val) -> str:
-    if val is None or (isinstance(val, float) and pd.isna(val)):
-        return ""
-    num = None
-    if isinstance(val, (int, float, np.number)):
+def _parse_numeric_cell(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, numbers.Real):
         num = float(val)
-    elif isinstance(val, str):
-        cleaned = val.replace(",", "").replace("%", "").replace("₹", "").strip()
-        if cleaned and cleaned not in ("-", "Total"):
-            try:
-                num = float(cleaned)
-            except ValueError:
-                num = None
-    if num is None or num == 0:
+        return num if math.isfinite(num) else None
+    if isinstance(val, str):
+        cleaned = (
+            val.replace(",", "")
+            .replace("%", "")
+            .replace("₹", "")
+            .replace("−", "-")
+            .strip()
+        )
+        if not cleaned or cleaned in {"-", "Total"}:
+            return None
+        try:
+            num = float(cleaned)
+            return num if math.isfinite(num) else None
+        except ValueError:
+            return None
+    return None
+
+
+def color_pnl_cell(val: Any) -> str:
+    num = _parse_numeric_cell(val)
+    if num is None or num == 0.0:
         return ""
     return "color: #198754; font-weight: 500;" if num > 0 else "color: #df514c; font-weight: 500;"
 
 
-def style_universe_action_cell(val) -> str:
+def style_universe_action_cell(val: Any) -> str:
     s = str(val or "").strip().upper()
     if not s or s == "-":
         return ""
@@ -115,25 +137,25 @@ def style_universe_action_cell(val) -> str:
 
 
 def classify_open_price_action(row: pd.Series) -> str:
-    ltp = pd.to_numeric(row.get("LTP"), errors="coerce")
-    sl = pd.to_numeric(row.get("Defined SL [RISK]"), errors="coerce")
-    net_chg = pd.to_numeric(row.get("Net chg."), errors="coerce")
+    ltp = _parse_numeric_cell(row.get("LTP"))
+    sl = _parse_numeric_cell(row.get("Defined SL [RISK]"))
+    net_chg = _parse_numeric_cell(row.get("Net chg."))
 
-    if pd.notna(ltp) and pd.notna(sl) and sl > 0 and ltp <= sl:
-        return "🚨 Exit (SL Hit)"
-    if pd.notna(ltp) and pd.notna(sl) and sl > 0 and ltp <= sl * 1.02:
-        return "⚠️ Near SL"
-    if pd.notna(net_chg) and net_chg >= 20.0:
+    if ltp is not None and sl is not None and sl > 0:
+        if ltp <= sl:
+            return "🚨 Exit (SL Hit)"
+        if ltp <= sl * NEAR_SL_BUFFER_RATIO:
+            return "⚠️ Near SL"
+    if net_chg is not None and net_chg >= TRAIL_TRIM_THRESHOLD_PCT:
         return "🎯 Trail / Trim"
     return "Hold"
 
 
 def classify_closed_price_action(row: pd.Series) -> str:
     for col in ("Net Pnl", "Net PnL", "Net P&L", "Net PNL"):
-        if col in row.index and pd.notna(row[col]):
-            raw_val = str(row[col]).replace(",", "").replace("₹", "").strip()
-            net_pnl = pd.to_numeric(raw_val, errors="coerce")
-            if pd.notna(net_pnl):
+        if col in row.index:
+            net_pnl = _parse_numeric_cell(row[col])
+            if net_pnl is not None:
                 if net_pnl > 0:
                     return "✅ Win"
                 if net_pnl < 0:
@@ -142,7 +164,7 @@ def classify_closed_price_action(row: pd.Series) -> str:
     return "-"
 
 
-def style_price_action_cell(val) -> str:
+def style_price_action_cell(val: Any) -> str:
     s = str(val or "").strip()
     if not s or s == "-":
         return ""
@@ -150,4 +172,15 @@ def style_price_action_cell(val) -> str:
         return "color: #df514c; font-weight: 600;"
     if any(k in s for k in ("Trail", "Win")):
         return "color: #198754; font-weight: 600;"
+    return "font-weight: 500;"
+
+
+def style_ema_breakdown_cell(val: Any) -> str:
+    s = str(val or "").strip()
+    if not s or s == "-":
+        return "color: #9b9b9b;"
+    if "Below" in s:
+        return "color: #df514c; font-weight: 600;"
+    if "Above" in s:
+        return "color: #198754; font-weight: 500;"
     return "font-weight: 500;"
