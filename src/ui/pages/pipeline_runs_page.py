@@ -96,7 +96,7 @@ PIPELINE_PRESETS: dict[str, PipelinePreset] = {
     "daily_monitor": PipelinePreset(
         key="daily_monitor",
         label="Daily Price Monitor Pipeline",
-        workflow_file="daily_price_monitor.yml",
+        workflow_file="daily_monitor_pipeline.yml",
         description="Mon-Fri NSE-holiday-aware ATH/EMA/SL monitor (--alerts, --holidays, --run-date).",
     ),
     "main_pipeline": PipelinePreset(
