@@ -23,6 +23,7 @@ from src.ui.auth import (
 )
 from src.ui.pages.classification_page import page_four_level_classification
 from src.ui.pages.closed_history_page import page_closed_history
+from src.ui.pages.guidelines_page import page_guidelines
 from src.ui.pages.open_positions_page import page_open_positions
 from src.ui.pages.pipeline_runs_page import page_pipeline_runs
 from src.ui.pages.sector_momentum_page import page_sector_momentum
@@ -38,6 +39,7 @@ st.set_page_config(
 inject_dashboard_styles()
 
 DEFAULT_GROUP_PAGE = "📂 Open Positions"
+GUIDELINES_PAGE = "📘 Trading Guidelines"
 
 
 def _ensure_authenticated(supabase) -> None:
@@ -119,6 +121,7 @@ def main() -> None:
 
         group_pages = [
             DEFAULT_GROUP_PAGE,
+            GUIDELINES_PAGE,
             "📜 Closed Trade History",
             "🚀 Sector Momentum",
         ]
@@ -188,6 +191,8 @@ def main() -> None:
 
     if active_page == "📂 Open Positions":
         page_open_positions(selected_group, group_cfg)
+    elif active_page == GUIDELINES_PAGE:
+        page_guidelines()
     elif active_page == "📜 Closed Trade History":
         page_closed_history(selected_group, group_cfg)
     elif active_page == "🚀 Sector Momentum":

@@ -88,41 +88,28 @@ def fetch_yfinance_ltp_map(symbols: tuple[str, ...], day_key: str) -> dict[str, 
     return ltp_by_sym
 
 
-def apply_daily_ltp_to_positions(
+def _apply_ltp_map_to_df(
     df: pd.DataFrame,
+    ltp_map: dict[str, float],
     *,
     uni_key: str,
-    force_refresh: bool = False,
-) -> tuple[pd.DataFrame, str]:
-    """Updates Open Positions with yfinance LTP and recalculates P&L + Defined SL."""
-    if df is None or df.empty:
-        return df, "No open positions"
-
+) -> tuple[pd.DataFrame, int]:
+    """Applies a symbol -> LTP map to holdings/lots and recomputes P&L + risk metrics."""
     sym_col = _find_col(df, ("Instrument", "Ticker", "Symbol", "TradingSymbol"))
     qty_col = _find_col(df, ("Qty.", "Qty", "Quantity", "Open Qty", "Net Qty"))
     cost_col = _find_col(df, ("Invested", "Total Cost", "Cost", "Value"))
     if not sym_col or not qty_col or not cost_col:
-        return df, "Missing required columns for LTP update"
-
-    now_ist = datetime.now(IST)
-    today_ist = now_ist.strftime("%Y-%m-%d")
-    cache_stamp = f"{today_ist}:{now_ist.strftime('%H%M%S')}" if force_refresh else today_ist
-
-    symbols = tuple(
-        sorted({normalize_symbol(s) for s in df[sym_col].dropna() if normalize_symbol(s)})
-    )
-    ltp_map = fetch_yfinance_ltp_map(symbols, cache_stamp)
-    if not ltp_map:
-        return df, f"yfinance returned no prices ({today_ist})"
+        return df, 0
 
     sizing_cfg = get_universe_sizing_config(uni_key)
     total_capital = float(sizing_cfg["total_capital"])
     allocation_pct = float(sizing_cfg["allocation_pct"])
     allowed_risk_pct = float(sizing_cfg.get("allowed_risk_pct", DEFAULT_ALLOWED_RISK_PCT))
 
+    sym_norm = df[sym_col].map(normalize_symbol)
     sym_tot_cost = (
         df.assign(
-            _sym=df[sym_col].map(normalize_symbol),
+            _sym=sym_norm,
             _cost=pd.to_numeric(df[cost_col], errors="coerce").fillna(0.0),
         )
         .groupby("_sym")["_cost"]
@@ -130,13 +117,13 @@ def apply_daily_ltp_to_positions(
     )
     sym_tot_qty = (
         df.assign(
-            _sym=df[sym_col].map(normalize_symbol),
+            _sym=sym_norm,
             _qty=pd.to_numeric(df[qty_col], errors="coerce").fillna(0.0),
         )
         .groupby("_sym")["_qty"]
         .sum()
     )
-    is_consolidated = df[sym_col].map(normalize_symbol).nunique() == len(df)
+    is_consolidated = sym_norm.nunique() == len(df)
 
     out = df.copy()
     ltp_col = _find_col(out, ("LTP", "ltp")) or "LTP"
@@ -156,6 +143,9 @@ def apply_daily_ltp_to_positions(
             continue
 
         ltp_val = float(ltp_map[sym])
+        if ltp_val <= 0:
+            continue
+
         qty_val = float(pd.to_numeric(row[qty_col], errors="coerce") or 0.0)
         cost_val = float(pd.to_numeric(row[cost_col], errors="coerce") or 0.0)
 
@@ -189,8 +179,92 @@ def apply_daily_ltp_to_positions(
             if val_alloc_col:
                 out.at[idx, val_alloc_col] = metrics["Current Value Allocation %"]
 
+    return out, updated_count
+
+
+def apply_daily_ltp_to_positions(
+    df: pd.DataFrame,
+    *,
+    uni_key: str,
+    force_refresh: bool = False,
+) -> tuple[pd.DataFrame, str]:
+    """Updates Open Positions with yfinance LTP and recalculates P&L + Defined SL."""
+    if df is None or df.empty:
+        return df, "No open positions"
+
+    sym_col = _find_col(df, ("Instrument", "Ticker", "Symbol", "TradingSymbol"))
+    qty_col = _find_col(df, ("Qty.", "Qty", "Quantity", "Open Qty", "Net Qty"))
+    cost_col = _find_col(df, ("Invested", "Total Cost", "Cost", "Value"))
+    if not sym_col or not qty_col or not cost_col:
+        return df, "Missing required columns for LTP update"
+
+    now_ist = datetime.now(IST)
+    today_ist = now_ist.strftime("%Y-%m-%d")
+    cache_stamp = f"{today_ist}:{now_ist.strftime('%H%M%S')}" if force_refresh else today_ist
+
+    symbols = tuple(
+        sorted({normalize_symbol(s) for s in df[sym_col].dropna() if normalize_symbol(s)})
+    )
+    ltp_map = fetch_yfinance_ltp_map(symbols, cache_stamp)
+    if not ltp_map:
+        return df, f"yfinance returned no prices ({today_ist})"
+
+    out, updated_count = _apply_ltp_map_to_df(df, ltp_map, uni_key=uni_key)
     stamp_text = now_ist.strftime("%Y-%m-%d %H:%M IST")
     return out, f"Updated {updated_count}/{len(symbols)} symbols via yfinance ({stamp_text}) • Day: {today_ist}"
+
+
+def hydrate_open_positions_ltp_df(
+    df: pd.DataFrame,
+    *,
+    uni_key: str,
+    key_prefix: str = "open_pos",
+    auto_fetch: bool = True,
+) -> tuple[pd.DataFrame, str | None]:
+    """Hydrates LTP & P&L on every load from session payload or cached yfinance fetch."""
+    if df is None or df.empty:
+        return df, None
+
+    payload_key = f"{key_prefix}_ltp_payload_{uni_key}"
+    status_key = f"{key_prefix}_ltp_status_{uni_key}"
+
+    cached_map = st.session_state.get(payload_key)
+    status_msg = st.session_state.get(status_key)
+
+    sym_col = _find_col(df, ("Instrument", "Ticker", "Symbol", "TradingSymbol"))
+    symbols = (
+        tuple(sorted({normalize_symbol(s) for s in df[sym_col].dropna() if normalize_symbol(s)}))
+        if sym_col
+        else ()
+    )
+
+    effective_map: dict[str, float] = {}
+    if isinstance(cached_map, dict):
+        effective_map.update(
+            {
+                normalize_symbol(k): float(v)
+                for k, v in cached_map.items()
+                if normalize_symbol(k) and pd.notna(v) and float(v) > 0
+            }
+        )
+
+    missing_syms = tuple(s for s in symbols if s not in effective_map)
+    if auto_fetch and missing_syms:
+        now_ist = datetime.now(IST)
+        today_ist = now_ist.strftime("%Y-%m-%d")
+        fetched = fetch_yfinance_ltp_map(missing_syms, today_ist)
+        if fetched:
+            effective_map.update({k: float(v) for k, v in fetched.items() if float(v) > 0})
+            st.session_state[payload_key] = effective_map
+            if not status_msg:
+                status_msg = f"Cached {len(effective_map)}/{len(symbols)} symbols via yfinance • Day: {today_ist}"
+                st.session_state[status_key] = status_msg
+
+    if not effective_map:
+        return df, status_msg
+
+    out, _ = _apply_ltp_map_to_df(df, effective_map, uni_key=uni_key)
+    return out, status_msg
 
 
 def render_open_positions_ltp_bar(
@@ -199,7 +273,7 @@ def render_open_positions_ltp_bar(
     uni_key: str,
     key_prefix: str = "open_pos",
 ) -> tuple[pd.DataFrame, str | None]:
-    """Renders manual LTP refresh controls inside Open Positions (no auto-fetch on rerun)."""
+    """Renders manual LTP refresh controls and applies cached/refreshed LTP."""
     payload_key = f"{key_prefix}_ltp_payload_{uni_key}"
     status_key = f"{key_prefix}_ltp_status_{uni_key}"
 
@@ -229,84 +303,12 @@ def render_open_positions_ltp_bar(
             st.caption(msg)
         return updated_df, msg
 
-    cached_map = st.session_state.get(payload_key)
-    status_msg = st.session_state.get(status_key)
-    if isinstance(cached_map, dict) and cached_map and not df.empty:
-        sym_col = _find_col(df, ("Instrument", "Ticker", "Symbol", "TradingSymbol"))
-        qty_col = _find_col(df, ("Qty.", "Qty", "Quantity", "Open Qty", "Net Qty"))
-        cost_col = _find_col(df, ("Invested", "Total Cost", "Cost", "Value"))
-        if sym_col and qty_col and cost_col:
-            sizing_cfg = get_universe_sizing_config(uni_key)
-            total_capital = float(sizing_cfg["total_capital"])
-            allocation_pct = float(sizing_cfg["allocation_pct"])
-            allowed_risk_pct = float(sizing_cfg.get("allowed_risk_pct", DEFAULT_ALLOWED_RISK_PCT))
-
-            sym_tot_cost = (
-                df.assign(
-                    _sym=df[sym_col].map(normalize_symbol),
-                    _cost=pd.to_numeric(df[cost_col], errors="coerce").fillna(0.0),
-                )
-                .groupby("_sym")["_cost"]
-                .sum()
-            )
-            sym_tot_qty = (
-                df.assign(
-                    _sym=df[sym_col].map(normalize_symbol),
-                    _qty=pd.to_numeric(df[qty_col], errors="coerce").fillna(0.0),
-                )
-                .groupby("_sym")["_qty"]
-                .sum()
-            )
-            is_consolidated = df[sym_col].map(normalize_symbol).nunique() == len(df)
-
-            out = df.copy()
-            ltp_col = _find_col(out, ("LTP", "ltp")) or "LTP"
-            if ltp_col not in out.columns:
-                out[ltp_col] = pd.NA
-            val_col = _find_col(out, ("Cur. val", "Current Value"))
-            pnl_col = _find_col(out, ("P&L", "Unrealized P&L"))
-            net_chg_col = _find_col(out, ("Net chg.", "P&L %"))
-            sl_col = _find_col(out, ("Defined SL [RISK]",))
-            val_alloc_col = _find_col(out, ("Current Value Allocation %",))
-
-            for idx, row in out.iterrows():
-                sym = normalize_symbol(row[sym_col])
-                if not sym or sym not in cached_map:
-                    continue
-                ltp_val = float(cached_map[sym])
-                qty_val = float(pd.to_numeric(row[qty_col], errors="coerce") or 0.0)
-                cost_val = float(pd.to_numeric(row[cost_col], errors="coerce") or 0.0)
-                out.at[idx, ltp_col] = round(ltp_val, 2)
-                if qty_val > 0:
-                    cur_val = round(qty_val * ltp_val, 2)
-                    pnl = round(cur_val - cost_val, 2)
-                    pnl_pct = round((pnl / cost_val) * 100.0, 2) if cost_val > 0 else 0.0
-                    if val_col:
-                        out.at[idx, val_col] = cur_val
-                    if pnl_col:
-                        out.at[idx, pnl_col] = pnl
-                    if net_chg_col:
-                        out.at[idx, net_chg_col] = pnl_pct
-
-                    sl_cost = float(sym_tot_cost.get(sym, cost_val)) if not is_consolidated else cost_val
-                    sl_qty = float(sym_tot_qty.get(sym, qty_val)) if not is_consolidated else qty_val
-                    metrics = compute_position_risk_metrics(
-                        tot_cost=sl_cost,
-                        tot_qty=sl_qty,
-                        ltp_sym=ltp_val,
-                        total_capital=total_capital,
-                        allocation_pct=allocation_pct,
-                        allowed_risk_pct=allowed_risk_pct,
-                    )
-                    if sl_col:
-                        out.at[idx, sl_col] = metrics["Defined SL [RISK]"]
-                    if val_alloc_col:
-                        out.at[idx, val_alloc_col] = metrics["Current Value Allocation %"]
-
-            with c2:
-                st.caption(status_msg or "Using refreshed LTP")
-            return out, status_msg
-
+    hydrated_df, status_msg = hydrate_open_positions_ltp_df(
+        df,
+        uni_key=uni_key,
+        key_prefix=key_prefix,
+        auto_fetch=True,
+    )
     with c2:
         st.caption(status_msg or "Using stored/snapshot LTP — click Refresh Daily LTP to fetch from yfinance")
-    return df, None
+    return hydrated_df, status_msg
