@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import pandas as pd
 import streamlit as st
+import yfinance as yf
 
 from config.settings import MONTH_COLS
 from src.db.supabase_repo import (
@@ -31,10 +33,80 @@ from src.ui.styling import (
     color_pnl_cell,
     format_indian_number,
     format_pct,
+    style_ema_breakdown_cell,
     style_price_action_cell,
     style_universe_action_cell,
-    style_ema_breakdown_cell
 )
+
+try:
+    from src.ui.open_positions_ltp import fetch_cached_nse_ltp_map as _external_fetch_ltp_map
+except ImportError:  # pragma: no cover
+    _external_fetch_ltp_map = None
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def _fetch_nse_ltp_map_cached(
+    symbols: tuple[str, ...],
+    cache_bust: int = 0,
+) -> dict[str, dict[str, float]]:
+    """Fetches NSE LTP and day % change via yfinance with TTL caching."""
+    _ = cache_bust
+    if _external_fetch_ltp_map is not None:
+        try:
+            ext = _external_fetch_ltp_map(symbols, cache_bust=cache_bust)
+            if isinstance(ext, dict) and ext:
+                return ext
+        except Exception:
+            pass
+
+    clean_syms = [normalize_symbol(s) for s in symbols if normalize_symbol(s)]
+    if not clean_syms:
+        return {}
+
+    ticker_map = {f"{s}.NS": s for s in clean_syms}
+    tickers = list(ticker_map.keys())
+    results: dict[str, dict[str, float]] = {}
+
+    try:
+        data = yf.download(
+            tickers=tickers,
+            period="5d",
+            interval="1d",
+            group_by="ticker",
+            auto_adjust=True,
+            progress=False,
+            threads=True,
+        )
+    except Exception:
+        return {}
+
+    if data is None or data.empty:
+        return {}
+
+    for yf_sym, raw_sym in ticker_map.items():
+        try:
+            if isinstance(data.columns, pd.MultiIndex):
+                if yf_sym not in data.columns.get_level_values(0):
+                    continue
+                close = pd.to_numeric(data[yf_sym]["Close"], errors="coerce").dropna()
+            else:
+                close = pd.to_numeric(data["Close"], errors="coerce").dropna()
+
+            if close.empty:
+                continue
+            ltp = float(close.iloc[-1])
+            if ltp <= 0:
+                continue
+            prev_close = float(close.iloc[-2]) if len(close) >= 2 else ltp
+            day_chg_pct = ((ltp - prev_close) / prev_close * 100.0) if prev_close > 0 else 0.0
+            results[raw_sym] = {
+                "ltp": round(ltp, 4),
+                "day_chg_pct": round(day_chg_pct, 2),
+            }
+        except Exception:
+            continue
+
+    return results
 
 
 def _attach_defined_sl_column(df: pd.DataFrame, *, uni_key: str) -> pd.DataFrame:
@@ -100,6 +172,77 @@ def _attach_defined_sl_column(df: pd.DataFrame, *, uni_key: str) -> pd.DataFrame
     return out
 
 
+def _attach_sizing_columns(df: pd.DataFrame, *, uni_key: str) -> pd.DataFrame:
+    """Computes remaining Allowed Investment (cap - Invested) and Allowed Shares."""
+    if df.empty:
+        return df
+
+    out = df.copy()
+    sizing_cfg = get_universe_sizing_config(uni_key) or {}
+
+    default_capital = (
+        300000.0
+        if uni_key.startswith("nifty_750")
+        else float(sizing_cfg.get("total_capital") or 300000.0)
+    )
+    default_alloc_pct = 6.5
+    default_cap = round(default_capital * default_alloc_pct / 100.0, 2)  # ₹19,500.00
+
+    total_capital = float(sizing_cfg.get("total_capital") or 0.0)
+    allocation_pct = float(sizing_cfg.get("allocation_pct") or 0.0)
+    per_stock_cap = (
+        round(total_capital * allocation_pct / 100.0, 2)
+        if total_capital > 0 and allocation_pct > 0
+        else 0.0
+    )
+    if per_stock_cap < 1000.0:
+        per_stock_cap = default_cap
+
+    qty_series = (
+        pd.to_numeric(out["Qty."], errors="coerce").fillna(0.0)
+        if "Qty." in out.columns
+        else pd.Series(0.0, index=out.index)
+    )
+    inv_series = (
+        pd.to_numeric(out["Invested"], errors="coerce").fillna(0.0)
+        if "Invested" in out.columns
+        else pd.Series(0.0, index=out.index)
+    )
+    ltp_series = (
+        pd.to_numeric(out["LTP"], errors="coerce")
+        if "LTP" in out.columns
+        else pd.Series(0.0, index=out.index)
+    )
+    avg_cost_series = (
+        pd.to_numeric(out["Avg. cost"], errors="coerce")
+        if "Avg. cost" in out.columns
+        else pd.Series(0.0, index=out.index)
+    )
+    ref_price = ltp_series.where(ltp_series > 0, avg_cost_series)
+
+    allowed_inv_vals: list[float] = []
+    allowed_shares_vals: list[int] = []
+    for idx in out.index:
+        invested_val = max(0.0, float(inv_series.loc[idx]))
+        rem_inv = round(max(0.0, per_stock_cap - invested_val), 2)
+        price_val = float(ref_price.loc[idx]) if pd.notna(ref_price.loc[idx]) else 0.0
+        cur_qty = max(0.0, float(qty_series.loc[idx]))
+
+        if per_stock_cap <= 0 or price_val <= 0:
+            allowed_inv_vals.append(rem_inv)
+            allowed_shares_vals.append(0)
+            continue
+
+        max_shares = math.floor(per_stock_cap / price_val)
+        rem_shares = max(0, max_shares - int(math.floor(cur_qty)))
+        allowed_inv_vals.append(rem_inv)
+        allowed_shares_vals.append(rem_shares)
+
+    out["Allowed Investment"] = allowed_inv_vals
+    out["Allowed Shares"] = allowed_shares_vals
+    return out
+
+
 def _recalculate_holdings_from_ltp(df: pd.DataFrame) -> pd.DataFrame:
     """Recomputes Cur. val, P&L, Net chg., and Price Action after LTP updates."""
     if df.empty or "LTP" not in df.columns:
@@ -125,6 +268,73 @@ def _recalculate_holdings_from_ltp(df: pd.DataFrame) -> pd.DataFrame:
 
     out["Price Action"] = out.apply(classify_open_price_action, axis=1)
     return out
+
+
+def _hydrate_open_df_with_ltp(open_df: pd.DataFrame, prefix: str) -> pd.DataFrame:
+    """Auto-hydrates LTP and Day chg. on every load from cached yfinance data + session overrides."""
+    if open_df.empty or "Instrument" not in open_df.columns:
+        return open_df
+
+    syms = tuple(
+        sorted({normalize_symbol(s) for s in open_df["Instrument"] if normalize_symbol(s)})
+    )
+    if not syms:
+        return open_df
+
+    bust = int(st.session_state.get(f"{prefix}_ltp_cache_bust", 0))
+    fetched_map = _fetch_nse_ltp_map_cached(syms, cache_bust=bust)
+
+    session_map = (
+        st.session_state.get(f"{prefix}_open_pos_ltp_map")
+        or st.session_state.get("open_pos_ltp_map")
+        or {}
+    )
+    norm_session = {
+        normalize_symbol(k): float(v)
+        for k, v in session_map.items()
+        if normalize_symbol(k) and pd.notna(v) and float(v) > 0
+    }
+
+    out = open_df.copy()
+    norm_syms = out["Instrument"].map(normalize_symbol)
+
+    fetched_ltp = pd.to_numeric(
+        norm_syms.map(lambda s: fetched_map.get(s, {}).get("ltp")),
+        errors="coerce",
+    )
+    session_ltp = pd.to_numeric(norm_syms.map(norm_session), errors="coerce")
+    existing_ltp = (
+        pd.to_numeric(out["LTP"], errors="coerce")
+        if "LTP" in out.columns
+        else pd.Series(index=out.index, dtype="float64")
+    )
+
+    merged_ltp = existing_ltp.where(existing_ltp.notna() & (existing_ltp > 0), fetched_ltp)
+    merged_ltp = session_ltp.where(session_ltp.notna() & (session_ltp > 0), merged_ltp)
+    out["LTP"] = merged_ltp
+
+    fetched_day = pd.to_numeric(
+        norm_syms.map(lambda s: fetched_map.get(s, {}).get("day_chg_pct")),
+        errors="coerce",
+    )
+    if fetched_day.notna().any():
+        existing_day = (
+            pd.to_numeric(out["Day chg."], errors="coerce")
+            if "Day chg." in out.columns
+            else pd.Series(0.0, index=out.index)
+        )
+        out["Day chg."] = fetched_day.where(fetched_day.notna(), existing_day).fillna(0.0).round(2)
+
+    combined_cache = {
+        s: float(v["ltp"])
+        for s, v in fetched_map.items()
+        if isinstance(v, dict) and float(v.get("ltp", 0.0)) > 0
+    }
+    combined_cache.update(norm_session)
+    if combined_cache:
+        st.session_state[f"{prefix}_open_pos_ltp_map"] = combined_cache
+
+    return _recalculate_holdings_from_ltp(out)
 
 
 def render_open_positions_action_history(
@@ -250,6 +460,7 @@ def page_open_positions(group_name: str, group_cfg: dict[str, Any]) -> None:
 
     open_df = filter_df_to_group_symbols(raw_open_df, allowed_symbols, strict=bool(allowed_symbols))
     closed_df = filter_df_to_group_symbols(raw_closed_df, allowed_symbols, strict=bool(allowed_symbols))
+    open_df = _hydrate_open_df_with_ltp(open_df, prefix)
 
     render_page_header_and_kpis(
         open_df,
@@ -290,9 +501,19 @@ def page_open_positions(group_name: str, group_cfg: dict[str, Any]) -> None:
         key_prefix=f"{prefix}_open_pos",
     )
     if ltp_status:
+        st.session_state[f"{prefix}_ltp_cache_bust"] = int(st.session_state.get(f"{prefix}_ltp_cache_bust", 0)) + 1
         view_df = _recalculate_holdings_from_ltp(view_df)
+        if "Instrument" in view_df.columns and "LTP" in view_df.columns:
+            ltp_updates = {
+                normalize_symbol(sym): float(price)
+                for sym, price in zip(view_df["Instrument"], pd.to_numeric(view_df["LTP"], errors="coerce"))
+                if normalize_symbol(sym) and pd.notna(price) and price > 0
+            }
+            if ltp_updates:
+                st.session_state[f"{prefix}_open_pos_ltp_map"] = ltp_updates
 
     view_df = _attach_defined_sl_column(view_df, uni_key=prefix)
+    view_df = _attach_sizing_columns(view_df, uni_key=prefix)
 
     # EMA 5/13/26 breakdown join (uses session candles if provided, else daily cached yfinance candles)
     candles_by_ticker = st.session_state.get(f"{prefix}_open_pos_ema_candles")
@@ -378,6 +599,15 @@ def page_open_positions(group_name: str, group_cfg: dict[str, Any]) -> None:
             key=f"{prefix}_open_pos_show_risk_cols",
         )
 
+    # Capture Allowed Shares from view_df before column filtering removes it
+    allowed_shares_by_sym: dict[str, float] = {}
+    if "Instrument" in view_df.columns and "Allowed Shares" in view_df.columns:
+        shares_num = pd.to_numeric(view_df["Allowed Shares"], errors="coerce").fillna(0.0)
+        for sym_raw, sh in zip(view_df["Instrument"], shares_num):
+            sym = normalize_symbol(sym_raw)
+            if sym:
+                allowed_shares_by_sym[sym] = max(allowed_shares_by_sym.get(sym, 0.0), float(sh))
+
     display_df = view_df.copy()
     if sym_filter and "Instrument" in display_df.columns:
         display_df = display_df[display_df["Instrument"].astype(str).str.upper().str.contains(sym_filter, na=False)]
@@ -411,6 +641,13 @@ def page_open_positions(group_name: str, group_cfg: dict[str, Any]) -> None:
             if badge_col in display_df.columns:
                 ordered_cols.insert(insert_at, badge_col)
         display_df = display_df[ordered_cols]
+
+    yellow_row_positions: set[int] = set()
+    if "Instrument" in display_df.columns and allowed_shares_by_sym:
+        for pos, sym_raw in enumerate(display_df["Instrument"]):
+            sym = normalize_symbol(sym_raw)
+            if sym and allowed_shares_by_sym.get(sym, 0.0) > 0:
+                yellow_row_positions.add(pos)
 
     styled_source = display_df.copy()
     for col in ("Qty.", "Allowed Shares"):
@@ -450,10 +687,14 @@ def page_open_positions(group_name: str, group_cfg: dict[str, Any]) -> None:
         styled_source = pd.concat([styled_source, pd.DataFrame([total_row])], ignore_index=True)
 
     pnl_color_cols = [c for c in ("P&L", "Net chg.", "Day chg.") if c in styled_source.columns]
+    total_row_pos = len(styled_source) - 1 if not display_df.empty else -1
 
-    def highlight_total_row(row: pd.Series) -> list[str]:
-        if str(row.get("Instrument", "")) == "Total":
+    def highlight_rows(row: pd.Series) -> list[str]:
+        row_pos = styled_source.index.get_loc(row.name)
+        if row_pos == total_row_pos or str(row.get("Instrument", "")) == "Total":
             return ["font-weight: 700; border-top: 2px solid rgba(150,150,150,0.35);"] * len(row)
+        if row_pos in yellow_row_positions:
+            return ["background-color: rgba(255, 230, 109, 0.45);"] * len(row)
         return [""] * len(row)
 
     styler = (
@@ -461,7 +702,7 @@ def page_open_positions(group_name: str, group_cfg: dict[str, Any]) -> None:
         .map(style_universe_action_cell, subset=["Action"] if "Action" in styled_source.columns else [])
         .map(style_price_action_cell, subset=["Price Action"] if "Price Action" in styled_source.columns else [])
         .map(style_ema_breakdown_cell, subset=["EMA Breakdown"] if "EMA Breakdown" in styled_source.columns else [])
-        .apply(highlight_total_row, axis=1)
+        .apply(highlight_rows, axis=1)
     )
     st.dataframe(styler, width="stretch", hide_index=True, height=clamp_table_height(len(styled_source)))
 

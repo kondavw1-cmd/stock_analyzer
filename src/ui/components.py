@@ -19,6 +19,7 @@ def render_page_header_and_kpis(
     title: str,
     subtitle: str = "",
     show_kpis: bool = False,
+    open_kpi_df: pd.DataFrame | None = None,
 ) -> None:
     st.title(title)
     if subtitle:
@@ -29,11 +30,12 @@ def render_page_header_and_kpis(
         return
 
     open_safe = open_df if isinstance(open_df, pd.DataFrame) else pd.DataFrame()
+    kpi_open_safe = open_kpi_df if isinstance(open_kpi_df, pd.DataFrame) else open_safe
     closed_safe = closed_df if isinstance(closed_df, pd.DataFrame) else pd.DataFrame()
 
-    total_invested = _safe_col_sum(open_safe, "Invested")
-    total_current_val = _safe_col_sum(open_safe, "Cur. val")
-    total_open_pnl = _safe_col_sum(open_safe, "P&L")
+    total_invested = _safe_col_sum(kpi_open_safe, "Invested")
+    total_current_val = _safe_col_sum(kpi_open_safe, "Cur. val")
+    total_open_pnl = _safe_col_sum(kpi_open_safe, "P&L")
 
     net_col = find_first_col(closed_safe, ("Net Pnl", "Net P&L", "Net PnL"))
     total_realized_pnl = _safe_col_sum(closed_safe, net_col)
@@ -59,7 +61,6 @@ def render_page_header_and_kpis(
         delta_color="normal" if total_realized_pnl >= 0 else "inverse",
     )
     st.markdown("---")
-
 
 def render_stored_status(status_key: str) -> None:
     raw = st.session_state.get(status_key)
