@@ -184,3 +184,73 @@ def style_ema_breakdown_cell(val: Any) -> str:
     if "Above" in s:
         return "color: #198754; font-weight: 500;"
     return "font-weight: 500;"
+
+CIRCUIT_BAND_TIERS = (2.0, 5.0, 10.0, 20.0)
+
+def classify_circuit_from_day_chg(
+    day_chg_pct: Any,
+    band_pct: float | None = None,
+    tolerance_pct: float = 0.25,
+    max_band_gap_pct: float = 1.5,
+) -> str:
+    val = pd.to_numeric(day_chg_pct, errors="coerce")
+    if pd.isna(val):
+        return "-"
+    chg = float(val)
+
+    if band_pct is not None and band_pct > 0:
+        if chg >= band_pct - tolerance_pct:
+            return f"UC ~{band_pct:.0f}%"
+        if chg <= -(band_pct - tolerance_pct):
+            return f"LC ~{band_pct:.0f}%"
+        return "-"
+
+    abs_chg = abs(chg)
+    nearest_tier = min(CIRCUIT_BAND_TIERS, key=lambda tier: abs(abs_chg - tier))
+    gap = abs(abs_chg - nearest_tier)
+
+    # Require the move to be at least near the band (or at/beyond it within tolerance)
+    if gap > max_band_gap_pct and abs_chg < nearest_tier - tolerance_pct:
+        return "-"
+
+    prefix = "UC?" if chg > 0 else "LC?"
+    return f"{prefix} {nearest_tier:.0f}%"
+
+LC_TIER_STYLES: dict[str, str] = {
+    "2": "color: #842029; background-color: rgba(223, 81, 76, 0.14); font-weight: 600;",
+    "5": "color: #6b151a; background-color: rgba(220, 53, 69, 0.26); font-weight: 600;",
+    "10": "color: #ffffff; background-color: rgba(185, 28, 28, 0.68); font-weight: 700;",
+    "20": (
+        "color: #ffffff; background-color: rgba(127, 29, 29, 0.92); "
+        "font-weight: 700; border: 1px solid rgba(255, 255, 255, 0.35);"
+    ),
+}
+
+UC_TIER_STYLES: dict[str, str] = {
+    "2": "color: #0f5132; background-color: rgba(25, 135, 84, 0.14); font-weight: 600;",
+    "5": "color: #0a3622; background-color: rgba(25, 135, 84, 0.26); font-weight: 600;",
+    "10": "color: #ffffff; background-color: rgba(21, 128, 61, 0.70); font-weight: 700;",
+    "20": "color: #ffffff; background-color: rgba(20, 83, 45, 0.92); font-weight: 700;",
+}
+
+
+def style_circuit_cell(val: Any) -> str:
+    text = str(val or "").strip()
+    if not text or text == "-":
+        return ""
+
+    is_lc = text.startswith("LC")
+    is_uc = text.startswith("UC")
+    if not (is_lc or is_uc):
+        return ""
+
+    palette = LC_TIER_STYLES if is_lc else UC_TIER_STYLES
+    for tier in ("20", "10", "5", "2"):
+        if f" {tier}%" in text or text.endswith(f"~{tier}%"):
+            return palette[tier]
+
+    return (
+        "color: #842029; background-color: rgba(223, 81, 76, 0.18); font-weight: 600;"
+        if is_lc
+        else "color: #0f5132; background-color: rgba(25, 135, 84, 0.16); font-weight: 600;"
+    )

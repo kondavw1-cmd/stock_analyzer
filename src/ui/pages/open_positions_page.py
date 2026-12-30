@@ -36,6 +36,8 @@ from src.ui.styling import (
     style_ema_breakdown_cell,
     style_price_action_cell,
     style_universe_action_cell,
+    classify_circuit_from_day_chg,
+    style_circuit_cell
 )
 
 try:
@@ -228,20 +230,22 @@ def _attach_sizing_columns(df: pd.DataFrame, *, uni_key: str) -> pd.DataFrame:
         price_val = float(ref_price.loc[idx]) if pd.notna(ref_price.loc[idx]) else 0.0
         cur_qty = max(0.0, float(qty_series.loc[idx]))
 
-        if per_stock_cap <= 0 or price_val <= 0:
+        if per_stock_cap <= 0 or price_val <= 0 or rem_inv <= 0:
             allowed_inv_vals.append(rem_inv)
             allowed_shares_vals.append(0)
             continue
 
-        max_shares = math.floor(per_stock_cap / price_val)
-        rem_shares = max(0, max_shares - int(math.floor(cur_qty)))
+        max_shares_by_cap = math.floor(per_stock_cap / price_val)
+        rem_shares_by_qty = max(0, max_shares_by_cap - int(math.floor(cur_qty)))
+        rem_shares_by_budget = math.floor(rem_inv / price_val)
+        rem_shares = min(rem_shares_by_qty, rem_shares_by_budget)
+
         allowed_inv_vals.append(rem_inv)
         allowed_shares_vals.append(rem_shares)
 
     out["Allowed Investment"] = allowed_inv_vals
     out["Allowed Shares"] = allowed_shares_vals
     return out
-
 
 def _recalculate_holdings_from_ltp(df: pd.DataFrame) -> pd.DataFrame:
     """Recomputes Cur. val, P&L, Net chg., and Price Action after LTP updates."""
@@ -515,6 +519,21 @@ def page_open_positions(group_name: str, group_cfg: dict[str, Any]) -> None:
     view_df = _attach_defined_sl_column(view_df, uni_key=prefix)
     view_df = _attach_sizing_columns(view_df, uni_key=prefix)
 
+    # Circuit flag column based on Day chg. (with optional per-symbol band_pct overrides)
+    band_map: dict[str, float] = st.session_state.get(f"{prefix}_circuit_band_map") or {}
+    if "Day chg." in view_df.columns:
+        syms_for_circuit = (
+            view_df["Instrument"].map(normalize_symbol)
+            if "Instrument" in view_df.columns
+            else pd.Series("", index=view_df.index)
+        )
+        view_df["Circuit"] = [
+            classify_circuit_from_day_chg(chg, band_pct=band_map.get(sym))
+            for sym, chg in zip(syms_for_circuit, view_df["Day chg."])
+        ]
+    else:
+        view_df["Circuit"] = "-"
+
     # EMA 5/13/26 breakdown join (uses session candles if provided, else daily cached yfinance candles)
     candles_by_ticker = st.session_state.get(f"{prefix}_open_pos_ema_candles")
     view_df = attach_ema_breakdown_column(
@@ -629,15 +648,17 @@ def page_open_positions(group_name: str, group_cfg: dict[str, Any]) -> None:
             "P&L",
             "Net chg.",
             "Day chg.",
+            "Circuit",
             "Action",
             "Price Action",
             "EMA Breakdown",
         ]
         display_df = display_df[[c for c in zerodha_core if c in display_df.columns]]
     else:
-        ordered_cols = [c for c in display_df.columns if c not in ("Action", "Price Action", "EMA Breakdown")]
+        badge_cols = ("Circuit", "EMA Breakdown", "Price Action", "Action")
+        ordered_cols = [c for c in display_df.columns if c not in badge_cols]
         insert_at = ordered_cols.index("Day chg.") + 1 if "Day chg." in ordered_cols else len(ordered_cols)
-        for badge_col in ("EMA Breakdown", "Price Action", "Action"):
+        for badge_col in badge_cols:
             if badge_col in display_df.columns:
                 ordered_cols.insert(insert_at, badge_col)
         display_df = display_df[ordered_cols]
@@ -702,6 +723,7 @@ def page_open_positions(group_name: str, group_cfg: dict[str, Any]) -> None:
         .map(style_universe_action_cell, subset=["Action"] if "Action" in styled_source.columns else [])
         .map(style_price_action_cell, subset=["Price Action"] if "Price Action" in styled_source.columns else [])
         .map(style_ema_breakdown_cell, subset=["EMA Breakdown"] if "EMA Breakdown" in styled_source.columns else [])
+        .map(style_circuit_cell, subset=["Circuit"] if "Circuit" in styled_source.columns else [])
         .apply(highlight_rows, axis=1)
     )
     st.dataframe(styler, width="stretch", hide_index=True, height=clamp_table_height(len(styled_source)))
